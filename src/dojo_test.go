@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -571,7 +572,7 @@ func TestManifestDeclaresGBRelayCustodyAndOnlyTheOpsTheCodeUses(t *testing.T) {
 			t.Errorf("%s must be GB only until the owner opens another country, got %v", k, l)
 		}
 	}
-	if s := string(raw); strings.Contains(s, "sk_") || strings.Contains(strings.ToLower(s), "apikey") {
+	if s := string(raw); regexp.MustCompile(`sk_(sandbox|prod)_[A-Za-z0-9]{8,}`).MatchString(s) || strings.Contains(strings.ToLower(s), "apikey") {
 		t.Error("no key in the manifest")
 	}
 	conn := m["connect"].(map[string]any)

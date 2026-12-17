@@ -105,7 +105,8 @@
     },
     "call_auth": {
       "kind": "api_key_header",
-      "header": "Authorization"
+      "header": "Authorization",
+      "prefix": "Basic "
     },
     "environments": {
       "test": {
@@ -113,6 +114,9 @@
         "api_base": "https://api.dojo.tech",
         "hosts": [
           "api.dojo.tech"
+        ],
+        "key_prefixes": [
+          "sk_sandbox_"
         ]
       },
       "live": {
@@ -120,6 +124,9 @@
         "api_base": "https://api.dojo.tech",
         "hosts": [
           "api.dojo.tech"
+        ],
+        "key_prefixes": [
+          "sk_prod_"
         ]
       }
     },
@@ -205,6 +212,10 @@
         "binding": "refund",
         "amount": "/amount"
       }
+    },
+    "partner_headers": {
+      "software-house-id": "software_house_id",
+      "reseller-id": "reseller_id"
     }
   }
 }
