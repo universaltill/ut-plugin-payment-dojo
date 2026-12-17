@@ -1,0 +1,465 @@
+package main
+
+// payment.dojo.authorize: Dojo Pay at Counter through the relay. A sale is two
+// objects: a payment intent (what is to be paid, captureMode Auto) and a
+// terminal session (the machine takes the card against that intent). The flow
+// creates the intent, creates a Sale session on the chosen machine, follows the
+// session by polling (Dojo asks for about one read a second) and reads the
+// intent back for the final word. It never declines by guess.
+//
+// The till kills an authorize call at 30 s (ut-docs#6304), so: poll to
+// pollBudget, ask for a cancel (Dojo accepts it only before the card is
+// presented, otherwise 422 and the sale goes on), re-read to hardDeadline, then
+// answer unknown. A later tap of Pay for the same sale settles the same session.
+//
+// Statuses relied on come from the documented enum (OpenAPI 2026-02-27):
+// InitiateRequested, Initiated, Authorized, Captured, CancelRequested,
+// Canceled, SignatureVerificationAccepted, SignatureVerificationRejected,
+// SignatureVerificationRequired, Expired, Declined. [U] None of them has met a
+// real terminal yet.
+
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	pollBudget   = 12 * time.Second
+	hardDeadline = 17 * time.Second
+	pollInterval = time.Second
+	relayCallMax = 15 * time.Second
+	gateLimit    = 29 * time.Second
+
+	attemptsKey = "attempts" // ONE bounded key (host cap 1,024 keys, no delete)
+	maxAttempts = 8
+	maxRefLen   = 128
+
+	declineUnknown      = "outcome_unknown"
+	declineCancelled    = "cancelled"
+	declineTimeout      = "reader_timeout"
+	declineNoReader     = "reader_not_bound"
+	declineCurrency     = "currency_unsupported"
+	declineInvalidAmt   = "invalid_amount"
+	declineAuthFailed   = "dojo_auth_failed"
+	declineBusy         = "terminal_busy"
+	declineOffline      = "reader_offline"
+	declineCardDeclined = "card_declined"
+)
+
+// Session statuses (documented enum).
+const (
+	sCaptured   = "Captured"
+	sAuthorized = "Authorized"
+	sDeclined   = "Declined"
+	sCanceled   = "Canceled"
+	sExpired    = "Expired"
+	sSigReject  = "SignatureVerificationRejected"
+)
+
+// Payment intent statuses (documented enum).
+const (
+	iCreated  = "Created"
+	iCaptured = "Captured"
+)
+
+// currencyOK: Dojo's Money schema accepts GBP and EUR.
+func currencyOK(c string) bool {
+	c = strings.ToUpper(strings.TrimSpace(c))
+	return c == "GBP" || c == "EUR"
+}
+
+type outcome struct {
+	approved bool
+	ref      string
+	auth     string
+	tip      int64
+	reason   string
+}
+
+func refused(reason string) outcome { return outcome{reason: reason} }
+
+// brokerDecline maps a broker refusal. ONLY a code that proves nothing was
+// started may decline; every other code (offline, failed, http_5xx, a new one)
+// is outcome_unknown: the request may already be on the machine.
+func brokerDecline(code string) string {
+	switch code {
+	case "terminal_busy":
+		return declineBusy
+	case "terminal_offline":
+		return declineOffline
+	case "unauthorized", "unauthenticated":
+		return declineAuthFailed
+	case "mode_mismatch":
+		return "reader_mode_mismatch"
+	case "not_onboarded", "not_configured", "disabled", "provider_unavailable",
+		"invalid_amount", "currency_mismatch", "currency_unsupported",
+		"device_role_forbidden", "device_role_unrecorded", "insecure_endpoint",
+		"invalid_reader":
+		return code
+	}
+	return declineUnknown
+}
+
+// ---- attempt records: one bounded key ----
+
+type attempt struct {
+	Event   string `json:"e"`
+	Seq     int    `json:"s"`
+	Intent  string `json:"i,omitempty"` // Dojo payment intent id once acknowledged
+	Session string `json:"t,omitempty"` // Dojo terminal session id once acknowledged
+	At      int64  `json:"at"`
+}
+
+func loadAttempts(kv kvStore) []attempt {
+	var l []attempt
+	_ = json.Unmarshal([]byte(kv.get(attemptsKey)), &l)
+	return l
+}
+
+func findAttempt(kv kvStore, event string) (attempt, bool) {
+	for _, a := range loadAttempts(kv) {
+		if a.Event == event && event != "" {
+			return a, true
+		}
+	}
+	return attempt{}, false
+}
+
+func putAttempt(kv kvStore, a attempt) {
+	list := make([]attempt, 0, maxAttempts)
+	for _, o := range loadAttempts(kv) {
+		if o.Event != a.Event {
+			list = append(list, o)
+		}
+	}
+	list = append(list, a)
+	if len(list) > maxAttempts {
+		list = list[len(list)-maxAttempts:]
+	}
+	b, _ := json.Marshal(list)
+	if err := kv.put(attemptsKey, b); err != nil {
+		// Not fatal: the idempotency key is deterministic, so a retry replays.
+		logf("dojo: attempt record refused: %v", err)
+	}
+}
+
+// ---- the flow ----
+
+type request struct {
+	Event    string // the till's authorize event id (stable across a re-tap of Pay)
+	Reader   string
+	Amount   int64
+	Currency string
+}
+
+type charger struct {
+	b     brokerAPI
+	clk   clock
+	kv    kvStore
+	req   request
+	start time.Time
+}
+
+func (c *charger) elapsed() time.Duration { return c.clk.now().Sub(c.start) }
+
+// canCall: a whole relay call still fits before the till's gate kill.
+func (c *charger) canCall() bool { return c.elapsed()+relayCallMax <= gateLimit }
+
+// isLostReply: the broker could not get Dojo's answer (core's own codes).
+func isLostReply(raw []byte) bool {
+	switch errCode(raw) {
+	case "offline", "failed", "timeout":
+		return true
+	}
+	return strings.HasPrefix(errCode(raw), "http_5")
+}
+
+type sessionState struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+type intentState struct {
+	ID       string         `json:"id"`
+	Status   string         `json:"status"`
+	Amount   int64          `json:"amount_minor"`
+	Currency string         `json:"currency"`
+	Tip      int64          `json:"tip_minor"`
+	Total    int64          `json:"total_minor"`
+	Refunded int64          `json:"refunded_minor"`
+	Auth     string         `json:"auth_code"`
+	Sessions []sessionState `json:"sessions"`
+}
+
+// get runs a read op and decodes it. nil with code "" = no usable answer.
+func (c *charger) get(op, id string, into any) (code string, ok bool) {
+	if !c.canCall() {
+		return "", false
+	}
+	raw, got := call(c.b, op, map[string]string{"id": id})
+	if !got {
+		return "", false
+	}
+	if code := errCode(raw); code != "" {
+		return code, false
+	}
+	if json.Unmarshal(raw, into) != nil {
+		return "", false
+	}
+	return "", true
+}
+
+func (c *charger) session(id string) (*sessionState, string) {
+	var s sessionState
+	if code, ok := c.get(opSessionGet, id, &s); !ok || s.Status == "" {
+		return nil, code
+	}
+	return &s, ""
+}
+
+func (c *charger) intent(id string) (*intentState, string) {
+	var in intentState
+	if code, ok := c.get(opIntentGet, id, &in); !ok || in.Status == "" {
+		return nil, code
+	}
+	return &in, ""
+}
+
+// settle reads the payment intent (Dojo: "retrieve the original payment intent
+// to ensure that the payment is complete") and approves only a Captured intent
+// that holds at least the sale amount. Anything else is pending, never a
+// decline: money may have moved.
+func (c *charger) settle(intentID string) outcome {
+	in, _ := c.intent(intentID)
+	if in == nil || in.Status != iCaptured {
+		return refused(declineUnknown)
+	}
+	if in.Amount < c.req.Amount || !strings.EqualFold(in.Currency, c.req.Currency) {
+		logf("dojo: amount_mismatch for %s", maskRef(intentID))
+		return refused(declineUnknown) // never approve the full amount, never decline money that moved
+	}
+	ref := in.ID
+	if ref == "" {
+		ref = intentID
+	}
+	return outcome{approved: true, ref: truncate(ref, maxRefLen), auth: in.Auth, tip: in.Tip}
+}
+
+func (c *charger) run() outcome {
+	r := c.req
+	if r.Amount <= 0 {
+		return refused(declineInvalidAmt)
+	}
+	if !currencyOK(r.Currency) {
+		return refused(declineCurrency)
+	}
+	if r.Reader == "" {
+		return refused(declineNoReader) // no setting to fall back to
+	}
+	if _, ok := dojoTerminal(r.Reader); !ok {
+		return refused(declineInvalidReader) // not a machine id this plugin listed
+	}
+	if r.Event == "" {
+		return refused("terminal_start_failed") // a constant key would replay an old sale
+	}
+
+	seq, intent, session := 0, "", ""
+	if a, ok := findAttempt(c.kv, r.Event); ok {
+		// The till re-sends the same event id when the cashier taps Pay again:
+		// settle the earlier session before creating another (ut-docs#1762).
+		seq, intent, session = a.Seq, a.Intent, a.Session
+	}
+	if session != "" {
+		s, _ := c.session(session)
+		if s == nil {
+			return refused(declineUnknown) // no answer is never a decline
+		}
+		switch s.Status {
+		case sCaptured:
+			return c.settle(intent)
+		case sDeclined, sCanceled, sSigReject:
+			seq++ // a finished session is never reused; the intent is (Dojo: re-use it)
+			session = ""
+		case sExpired, sAuthorized:
+			return c.unconfirmed(intent)
+		default:
+			return c.follow(intent, session)
+		}
+	}
+	if intent != "" {
+		// Re-using the intent of a declined or cancelled try: it must still be open.
+		in, _ := c.intent(intent)
+		switch {
+		case in == nil:
+			return refused(declineUnknown)
+		case in.Status == iCaptured:
+			return c.settle(intent)
+		case in.Status != iCreated:
+			intent = ""
+		}
+	}
+	if intent == "" {
+		o, started := c.createIntent(seq)
+		if !started {
+			return o
+		}
+		intent = o.ref
+	}
+	return c.createSession(seq, intent)
+}
+
+// createIntent makes the payment intent. A lost reply is repeated once with the
+// SAME key (no money moves until a session exists, so even a second intent
+// would be harmless).
+func (c *charger) createIntent(seq int) (outcome, bool) {
+	r := c.req
+	putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix()})
+	body := map[string]any{
+		"idempotency_key":    idemKey(r.Event, strconv.Itoa(seq)),
+		"amount_minor":       r.Amount,
+		"currency":           strings.ToUpper(r.Currency),
+		"merchant_reference": shortRef("sale", r.Event, strconv.Itoa(seq)),
+	}
+	var raw []byte
+	var ok bool
+	for try := 0; try < 2; try++ {
+		if !c.canCall() {
+			return refused(declineUnknown), false
+		}
+		raw, ok = call(c.b, opIntentCreate, body)
+		if ok && !isLostReply(raw) {
+			break
+		}
+		if try == 1 {
+			return refused(declineUnknown), false
+		}
+	}
+	if code := errCode(raw); code != "" {
+		return refused(brokerDecline(code)), false
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &created) != nil || !idRe.MatchString(created.ID) {
+		return refused(declineUnknown), false
+	}
+	putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, Intent: created.ID, At: c.clk.now().Unix()})
+	return outcome{ref: created.ID}, true
+}
+
+func (c *charger) createSession(seq int, intent string) outcome {
+	r := c.req
+	body := map[string]any{"terminal_id": r.Reader, "intent_id": intent}
+	for try := 0; try < 2; try++ {
+		if !c.canCall() {
+			return refused(declineUnknown)
+		}
+		raw, ok := call(c.b, opSessionCreate, body)
+		if ok && !isLostReply(raw) {
+			if code := errCode(raw); code != "" {
+				// Nothing was created at Dojo: give the unused intent back.
+				c.dropIntent(seq, intent)
+				return refused(brokerDecline(code))
+			}
+			var s sessionState
+			if json.Unmarshal(raw, &s) != nil || !idRe.MatchString(s.ID) {
+				return refused(declineUnknown)
+			}
+			putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, Intent: intent, Session: s.ID, At: c.clk.now().Unix()})
+			return c.follow(intent, s.ID)
+		}
+		// The reply was lost: Dojo may hold the session. The intent lists its
+		// sessions: adopt it rather than start a second one.
+		if in, _ := c.intent(intent); in != nil && len(in.Sessions) > 0 {
+			s := in.Sessions[len(in.Sessions)-1]
+			putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, Intent: intent, Session: s.ID, At: c.clk.now().Unix()})
+			return c.follow(intent, s.ID)
+		}
+		// No session on the intent: the request never arrived. One repeat.
+	}
+	return refused(declineUnknown)
+}
+
+// dropIntent cancels an intent no session was created for and forgets it, so
+// the next try of the same sale starts clean. Best effort: a failure only
+// leaves an unpaid intent that Dojo expires.
+func (c *charger) dropIntent(seq int, intent string) {
+	if c.canCall() {
+		_, _ = call(c.b, opIntentCancel, map[string]string{"id": intent})
+	}
+	putAttempt(c.kv, attempt{Event: c.req.Event, Seq: seq + 1, At: c.clk.now().Unix()})
+}
+
+// unconfirmed: the session ended Expired or Authorized, which Dojo says cannot
+// be confirmed from the session. The intent is the authority: Captured means
+// paid, anything else is pending for a human, never a decline and never an
+// automatic second charge.
+func (c *charger) unconfirmed(intent string) outcome {
+	if in, _ := c.intent(intent); in != nil && in.Status == iCaptured {
+		return c.settle(intent)
+	}
+	return refused(declineUnknown)
+}
+
+// final maps a session status to a final outcome; done=false: not final yet.
+func (c *charger) final(intent, status string, afterCancel bool) (outcome, bool) {
+	switch status {
+	case sCaptured:
+		return c.settle(intent), true
+	case sDeclined, sSigReject:
+		return refused(declineCardDeclined), true
+	case sCanceled:
+		if afterCancel {
+			return refused(declineTimeout), true
+		}
+		return refused(declineCancelled), true
+	case sExpired, sAuthorized:
+		return c.unconfirmed(intent), true
+	}
+	return outcome{}, false
+}
+
+func (c *charger) follow(intent, session string) outcome {
+	for c.elapsed() < pollBudget {
+		if s, code := c.session(session); s != nil {
+			if o, done := c.final(intent, s.Status, false); done {
+				return o
+			}
+		} else if code != "" {
+			logf("dojo: status poll error %s", code) // transient: keep polling
+		}
+		c.clk.sleep(pollInterval)
+	}
+	// Out of time: ask for a cancel (only a request; 422 once the card is in),
+	// then read what happened.
+	if c.canCall() {
+		_, _ = call(c.b, opSessionCancel, map[string]string{"id": session})
+	}
+	for {
+		if !c.canCall() {
+			return refused(declineUnknown) // pending: a read could outlive the gate
+		}
+		if s, _ := c.session(session); s != nil {
+			if o, done := c.final(intent, s.Status, true); done {
+				return o
+			}
+		}
+		if c.elapsed() >= hardDeadline {
+			return refused(declineUnknown) // pending, never declined by guess
+		}
+		c.clk.sleep(pollInterval)
+	}
+}
+
+// logOutcome writes the one line a finished authorize leaves in the till log:
+// amount, currency and a masked tail of the reference, never a provider id,
+// auth code, card detail or message.
+func logOutcome(o outcome, amount int64, currency string) {
+	if o.approved {
+		logf("dojo: APPROVED %d %s (%s)", amount, currency, maskRef(o.ref))
+		return
+	}
+	logf("dojo: DECLINED %d %s (%s)", amount, currency, o.reason)
+}

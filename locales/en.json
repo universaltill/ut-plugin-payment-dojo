@@ -1,0 +1,23 @@
+{
+  "payment_dojo.credential_source.label": "Card machine connection",
+  "payment_dojo.credential_source.help": "Set by the till when Dojo is connected or disconnected. You do not need to change it.",
+  "payment_dojo.connect.title": "Dojo card machine",
+  "payment_dojo.connect.not_connected": "Dojo is not connected.",
+  "payment_dojo.connect.intro": "Connect Dojo in my.universaltill.com: open Integrations, choose Dojo and paste your Dojo API key from the Dojo developer portal. The key stays in the cloud and is never typed on this till. Then come back here and check again.",
+  "payment_dojo.connect.check": "Check again",
+  "payment_dojo.connect.connected": "Dojo is connected.",
+  "payment_dojo.connect.lost": "Dojo no longer accepts the connection. Paste a new API key in my.universaltill.com, Integrations.",
+  "payment_dojo.connect.account": "Account",
+  "payment_dojo.connect.mode": "Mode",
+  "payment_dojo.connect.disconnect": "Disconnect",
+  "payment_dojo.connect.approve_disconnect": "Disconnect Dojo from this shop",
+  "payment_dojo.connect.disconnect_help": "Disconnecting stops card payments on Dojo machines until you connect again. Pick the machine under Card readers.",
+  "payment_dojo.connect.notice.role": "Dojo can only be managed on the main till.",
+  "payment_dojo.connect.notice.offline": "The till cannot reach the cloud. Check the connection.",
+  "payment_dojo.connect.notice.not_enrolled": "This till is not registered with the cloud yet.",
+  "payment_dojo.connect.notice.not_supported": "Dojo is not available yet.",
+  "payment_dojo.connect.notice.not_configured": "Dojo is not set up on our side yet. Please try later.",
+  "payment_dojo.connect.notice.not_approved": "A manager PIN is needed for this.",
+  "payment_dojo.connect.notice.disconnect_failed": "Could not disconnect. Dojo is still connected.",
+  "payment_dojo.connect.notice.failed": "That did not work. Nothing was changed. Try again."
+}
