@@ -92,6 +92,7 @@
   "connect": {
     "provider": "dojo",
     "flow": "api_key",
+    "kind": "card_reader",
     "custody": "relay",
     "labels": {
       "name": "Dojo"
