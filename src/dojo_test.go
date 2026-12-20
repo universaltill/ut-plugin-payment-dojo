@@ -596,6 +596,23 @@ func TestManifestDeclaresGBRelayCustodyAndOnlyTheOpsTheCodeUses(t *testing.T) {
 	}
 }
 
+// ADR-0273: my.'s Payments page reads the provider's kind from the signed
+// manifest's connect block (closed list), never from code or tags.
+func TestManifestDeclaresItsPaymentKindForMy(t *testing.T) {
+	raw, _ := os.ReadFile("../manifest.json")
+	var m struct {
+		Connect struct {
+			Kind string `json:"kind"`
+		} `json:"connect"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Connect.Kind != "card_reader" {
+		t.Errorf("connect.kind = %q, want card_reader (Dojo Pay at Counter drives card machines)", m.Connect.Kind)
+	}
+}
+
 func TestManifestFixedHeadersAreAVersionOnly(t *testing.T) {
 	m := loadManifest(t)
 	if m.Connect.Headers["version"] != apiVersion || len(m.Connect.Headers) != 1 {
