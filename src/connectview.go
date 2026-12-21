@@ -2,7 +2,7 @@ package main
 
 // The Dojo connection card for slot payments.providers (Settings > Payments >
 // Card readers, ADR-0266). Dojo is linked with the shop's own API key, and the
-// key is pasted in my.universaltill.com (Integrations), never on the till: the
+// key is pasted on my.universaltill.com's Payments page (ADR-0273), never on the till: the
 // owner rule is no secret on the till, and the cloud seals the key (flow
 // api_key, custody relay). So this card only SHOWS the state and offers
 // Disconnect (manager PIN). It talks to the cloud through payment_connect
