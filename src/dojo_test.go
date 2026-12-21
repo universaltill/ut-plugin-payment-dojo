@@ -791,3 +791,23 @@ func TestUnresolvedSaleKeepsItsRecordAfterManyOtherSales(t *testing.T) {
 		}
 	}
 }
+
+// S16: the Dojo key is pasted on my.'s Payments page (ADR-0273), not under
+// Integrations. Every shop text that sends the owner there names Payments.
+func TestShopTextNamesMyPaymentsPage(t *testing.T) {
+	raw, _ := os.ReadFile("../manifest.json")
+	var m struct {
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	l := loadLocale(t)
+	texts := map[string]string{"manifest description": m.Description,
+		"connect.intro": l["payment_dojo.connect.intro"], "connect.lost": l["payment_dojo.connect.lost"]}
+	for name, s := range texts {
+		if strings.Contains(s, "Integrations") || !strings.Contains(s, "Payments") {
+			t.Errorf("%s must send the owner to Payments in my.universaltill.com: %q", name, s)
+		}
+	}
+}
