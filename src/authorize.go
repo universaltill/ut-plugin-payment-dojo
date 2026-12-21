@@ -62,6 +62,7 @@ const (
 const (
 	iCreated  = "Created"
 	iCaptured = "Captured"
+	iCanceled = "Canceled"
 )
 
 // currencyOK: Dojo's Money schema accepts GBP and EUR.
@@ -265,14 +266,14 @@ func (c *charger) intent(id string) (*intentState, string) {
 
 // settle reads the payment intent (Dojo: "retrieve the original payment intent
 // to ensure that the payment is complete") and approves only a Captured intent
-// that holds at least the sale amount. Anything else is pending, never a
-// decline: money may have moved.
+// that holds exactly the sale amount and currency. Anything else is pending,
+// never a decline: money may have moved (less, or more, than the sale).
 func (c *charger) settle(intentID string) outcome {
 	in, _ := c.intent(intentID)
 	if in == nil || in.Status != iCaptured {
 		return refused(declineUnknown)
 	}
-	if in.Amount < c.req.Amount || !strings.EqualFold(in.Currency, c.req.Currency) {
+	if in.Amount != c.req.Amount || !strings.EqualFold(in.Currency, c.req.Currency) {
 		logf("dojo: amount_mismatch for %s", maskRef(intentID))
 		return refused(declineUnknown) // never approve the full amount, never decline money that moved
 	}
@@ -335,15 +336,23 @@ func (c *charger) run() outcome {
 		}
 	}
 	if intent != "" {
-		// Re-using the intent of a declined or cancelled try: it must still be open.
+		// Re-using the intent of a declined or cancelled try: it must still be
+		// open, and for this amount.
 		in, _ := c.intent(intent)
 		switch {
 		case in == nil:
 			return refused(declineUnknown)
 		case in.Status == iCaptured:
 			return c.settle(intent)
+		case in.Status == iCanceled:
+			// Closed with no money: the next try takes a fresh intent (a new
+			// key, or Dojo would hand the cancelled one back).
+			intent, c.old = "", nil
+			seq++
 		case in.Status != iCreated:
-			intent = ""
+			// Authorized, Reversed, Refunded or a new word: money may be held
+			// or have moved. A human looks; never a new charge behind them.
+			return refused(declineUnknown)
 		default:
 			// A session-create reply was lost earlier and Dojo may hold that
 			// session: follow it, never start a second one.
@@ -353,6 +362,16 @@ func (c *charger) run() outcome {
 			}
 			if id != "" {
 				return c.adopt(seq, intent, id)
+			}
+			if in.Amount != r.Amount || !strings.EqualFold(in.Currency, r.Currency) {
+				// The basket changed between taps: the open intent is for
+				// another amount. Cancel it (no session is on it, so no money
+				// can move) and charge the new amount on a fresh intent.
+				if c.canCall() {
+					_, _ = call(c.b, opIntentCancel, map[string]string{"id": intent})
+				}
+				intent, c.old = "", nil
+				seq++
 			}
 		}
 	}
