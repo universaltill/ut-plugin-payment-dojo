@@ -668,3 +668,15 @@ func TestLostSessionReplyAndUnreadableIntentIsUnknownAndTheNextTapAdopts(t *test
 		}
 	}
 }
+
+func TestManyDeclinesOfOneSaleStayDeclinesAndMoveToAFreshIntent(t *testing.T) {
+	r := newRig(t)
+	for i := 0; i < maxOld+3; i++ {
+		if o := r.pay("evt-1", refDec, 500, "GBP"); o.approved || o.reason != declineCardDeclined {
+			t.Fatalf("try %d: want card_declined, got %+v", i, o)
+		}
+	}
+	if n := r.count("POST /payment-intents"); n != 2 {
+		t.Fatalf("one intent per %d tries, want 2 intents, got %d", maxOld+1, n)
+	}
+}

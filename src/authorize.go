@@ -109,8 +109,13 @@ type attempt struct {
 	Seq     int    `json:"s"`
 	Intent  string `json:"i,omitempty"` // Dojo payment intent id once acknowledged
 	Session string `json:"t,omitempty"` // Dojo terminal session id once acknowledged
-	At      int64  `json:"at"`
+	// Old: the sessions of this intent that already ended (declined,
+	// cancelled) and were left behind; they are never adopted again.
+	Old []string `json:"o,omitempty"`
+	At  int64    `json:"at"`
 }
+
+const maxOld = 4 // finished sessions remembered per intent; then the next try takes a fresh intent
 
 func loadAttempts(kv kvStore) []attempt {
 	var l []attempt
@@ -160,6 +165,37 @@ type charger struct {
 	kv    kvStore
 	req   request
 	start time.Time
+	old   []string // finished sessions of the current intent (attempt.Old)
+}
+
+// save records where the sale stands.
+func (c *charger) save(seq int, intent, session string) {
+	putAttempt(c.kv, attempt{Event: c.req.Event, Seq: seq, Intent: intent, Session: session, Old: c.old, At: c.clk.now().Unix()})
+}
+
+// pick finds the session of this sale among the intent's sessions: one not
+// already finished. ok=false: more than one candidate, so which one is ours
+// cannot be told (the caller answers outcome_unknown).
+func (c *charger) pick(in *intentState) (id string, ok bool) {
+	for _, s := range in.Sessions {
+		if hasString(c.old, s.ID) {
+			continue
+		}
+		if id != "" {
+			return "", false
+		}
+		id = s.ID
+	}
+	return id, true
+}
+
+func hasString(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *charger) elapsed() time.Duration { return c.clk.now().Sub(c.start) }
@@ -269,7 +305,7 @@ func (c *charger) run() outcome {
 	if a, ok := findAttempt(c.kv, r.Event); ok {
 		// The till re-sends the same event id when the cashier taps Pay again:
 		// settle the earlier session before creating another (ut-docs#1762).
-		seq, intent, session = a.Seq, a.Intent, a.Session
+		seq, intent, session, c.old = a.Seq, a.Intent, a.Session, a.Old
 	}
 	if session != "" {
 		s, _ := c.session(session)
@@ -281,6 +317,16 @@ func (c *charger) run() outcome {
 			return c.settle(intent)
 		case sDeclined, sCanceled, sSigReject:
 			seq++ // a finished session is never reused; the intent is (Dojo: re-use it)
+			if len(c.old) >= maxOld {
+				// The list is full: leave this intent (its session ended) and
+				// start the next try on a fresh one.
+				if c.canCall() {
+					_, _ = call(c.b, opIntentCancel, map[string]string{"id": intent})
+				}
+				intent, c.old = "", nil
+			} else {
+				c.old = append(c.old, session)
+			}
 			session = ""
 		case sExpired, sAuthorized:
 			return c.unconfirmed(intent)
@@ -298,6 +344,16 @@ func (c *charger) run() outcome {
 			return c.settle(intent)
 		case in.Status != iCreated:
 			intent = ""
+		default:
+			// A session-create reply was lost earlier and Dojo may hold that
+			// session: follow it, never start a second one.
+			id, ok := c.pick(in)
+			if !ok {
+				return refused(declineUnknown)
+			}
+			if id != "" {
+				return c.adopt(seq, intent, id)
+			}
 		}
 	}
 	if intent == "" {
@@ -315,7 +371,8 @@ func (c *charger) run() outcome {
 // would be harmless).
 func (c *charger) createIntent(seq int) (outcome, bool) {
 	r := c.req
-	putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix()})
+	c.old = nil // a new intent has no sessions
+	c.save(seq, "", "")
 	body := map[string]any{
 		"idempotency_key":    idemKey(r.Event, strconv.Itoa(seq)),
 		"amount_minor":       r.Amount,
@@ -345,7 +402,7 @@ func (c *charger) createIntent(seq int) (outcome, bool) {
 	if json.Unmarshal(raw, &created) != nil || !idRe.MatchString(created.ID) {
 		return refused(declineUnknown), false
 	}
-	putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, Intent: created.ID, At: c.clk.now().Unix()})
+	c.save(seq, created.ID, "")
 	return outcome{ref: created.ID}, true
 }
 
@@ -359,6 +416,12 @@ func (c *charger) createSession(seq int, intent string) outcome {
 		raw, ok := call(c.b, opSessionCreate, body)
 		if ok && !isLostReply(raw) {
 			if code := errCode(raw); code != "" {
+				if try > 0 {
+					// A repeat after a lost reply: the refusal may be about
+					// our own first session (409 "an active session"), so it
+					// proves nothing. Keep the intent; the next tap adopts.
+					return refused(declineUnknown)
+				}
 				// Nothing was created at Dojo: give the unused intent back.
 				c.dropIntent(seq, intent)
 				return refused(brokerDecline(code))
@@ -367,19 +430,29 @@ func (c *charger) createSession(seq int, intent string) outcome {
 			if json.Unmarshal(raw, &s) != nil || !idRe.MatchString(s.ID) {
 				return refused(declineUnknown)
 			}
-			putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, Intent: intent, Session: s.ID, At: c.clk.now().Unix()})
+			c.save(seq, intent, s.ID)
 			return c.follow(intent, s.ID)
 		}
 		// The reply was lost: Dojo may hold the session. The intent lists its
 		// sessions: adopt it rather than start a second one.
-		if in, _ := c.intent(intent); in != nil && len(in.Sessions) > 0 {
-			s := in.Sessions[len(in.Sessions)-1]
-			putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, Intent: intent, Session: s.ID, At: c.clk.now().Unix()})
-			return c.follow(intent, s.ID)
+		in, _ := c.intent(intent)
+		if in == nil {
+			// Cannot tell whether a session is live: never repeat behind the
+			// cashier. The record keeps the intent; the next tap reads it again.
+			return refused(declineUnknown)
+		}
+		if len(in.Sessions) > 0 {
+			return c.adopt(seq, intent, in.Sessions[len(in.Sessions)-1].ID)
 		}
 		// No session on the intent: the request never arrived. One repeat.
 	}
 	return refused(declineUnknown)
+}
+
+// adopt records a session Dojo holds for this sale and follows it.
+func (c *charger) adopt(seq int, intent, session string) outcome {
+	c.save(seq, intent, session)
+	return c.follow(intent, session)
 }
 
 // dropIntent cancels an intent no session was created for and forgets it, so
@@ -389,7 +462,8 @@ func (c *charger) dropIntent(seq int, intent string) {
 	if c.canCall() {
 		_, _ = call(c.b, opIntentCancel, map[string]string{"id": intent})
 	}
-	putAttempt(c.kv, attempt{Event: c.req.Event, Seq: seq + 1, At: c.clk.now().Unix()})
+	c.old = nil
+	c.save(seq+1, "", "")
 }
 
 // unconfirmed: the session ended Expired or Authorized, which Dojo says cannot
