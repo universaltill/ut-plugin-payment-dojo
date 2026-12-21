@@ -710,3 +710,50 @@ func TestLostSessionReplyOnAReusedIntentNeverAdoptsTheOldDeclinedSession(t *test
 		}
 	})
 }
+
+// S14: a reused intent must still be for THIS amount and currency, and only an
+// intent that holds exactly the sale amount is approved.
+func TestReusedIntentMustMatchTheAmountAndSettleNeedsTheExactAmount(t *testing.T) {
+	t.Run("basket lowered between taps", func(t *testing.T) {
+		r := newRig(t)
+		if o := r.pay("evt-1", refDec, 500, "GBP"); o.reason != declineCardDeclined {
+			t.Fatalf("setup: %+v", o)
+		}
+		var old string
+		for id := range r.f.intents {
+			old = id
+		}
+		o := r.pay("evt-1", refOK, 400, "GBP")
+		if !o.approved || r.f.intents[o.ref] == nil || r.f.intents[o.ref].Amount != 400 {
+			t.Fatalf("the customer must be charged 400, not the old 500: %+v", o)
+		}
+		if r.f.intents[old].Status != "Canceled" {
+			t.Fatalf("the 500 intent must be cancelled, is %s", r.f.intents[old].Status)
+		}
+	})
+	t.Run("more captured than sold", func(t *testing.T) {
+		r := newRig(t)
+		r.f.short = -100
+		if o := r.pay("evt-1", refOK, 1000, "GBP"); o.approved || o.reason != declineUnknown {
+			t.Fatalf("1100 captured for a 1000 sale is never approved: got %+v", o)
+		}
+	})
+	t.Run("intent neither open nor captured", func(t *testing.T) {
+		r := newRig(t)
+		if o := r.pay("evt-1", refDec, 500, "GBP"); o.reason != declineCardDeclined {
+			t.Fatalf("setup: %+v", o)
+		}
+		for _, in := range r.f.intents {
+			in.Status = "Authorized" // money may be held
+		}
+		before := len(r.f.reqs)
+		if o := r.pay("evt-1", refOK, 500, "GBP"); o.approved || o.reason != declineUnknown {
+			t.Fatalf("an Authorized intent is outcome_unknown, got %+v", o)
+		}
+		for _, q := range r.f.reqs[before:] {
+			if strings.HasPrefix(q, "POST ") {
+				t.Fatalf("no new intent or session behind the cashier: %v", r.f.reqs[before:])
+			}
+		}
+	})
+}
