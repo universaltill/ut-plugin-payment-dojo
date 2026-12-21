@@ -33,8 +33,11 @@ const (
 	gateLimit    = 29 * time.Second
 
 	attemptsKey = "attempts" // ONE bounded key (host cap 1,024 keys, no delete)
-	maxAttempts = 8
-	maxRefLen   = 128
+	// maxAttempts records fit the host's 64 KiB value cap even at their
+	// largest (~370 B with maxOld finished sessions); maxAttemptBytes guards it.
+	maxAttempts     = 128
+	maxAttemptBytes = 56 * 1024
+	maxRefLen       = 128
 
 	declineUnknown      = "outcome_unknown"
 	declineCancelled    = "cancelled"
@@ -114,6 +117,10 @@ type attempt struct {
 	// cancelled) and were left behind; they are never adopted again.
 	Old []string `json:"o,omitempty"`
 	At  int64    `json:"at"`
+	// Done: the sale got a final answer (approved or a proven refusal). Only
+	// a done record may be dropped to make room; an unresolved one (outcome
+	// unknown, money may have moved) is kept so its next tap settles it.
+	Done bool `json:"d,omitempty"`
 }
 
 const maxOld = 4 // finished sessions remembered per intent; then the next try takes a fresh intent
@@ -134,20 +141,46 @@ func findAttempt(kv kvStore, event string) (attempt, bool) {
 }
 
 func putAttempt(kv kvStore, a attempt) {
-	list := make([]attempt, 0, maxAttempts)
+	list := make([]attempt, 0, maxAttempts+1)
 	for _, o := range loadAttempts(kv) {
 		if o.Event != a.Event {
 			list = append(list, o)
 		}
 	}
 	list = append(list, a)
-	if len(list) > maxAttempts {
-		list = list[len(list)-maxAttempts:]
-	}
 	b, _ := json.Marshal(list)
+	for len(list) > 1 && (len(list) > maxAttempts || len(b) > maxAttemptBytes) {
+		list = dropOldest(list)
+		b, _ = json.Marshal(list)
+	}
 	if err := kv.put(attemptsKey, b); err != nil {
 		// Not fatal: the idempotency key is deterministic, so a retry replays.
 		logf("dojo: attempt record refused: %v", err)
+	}
+}
+
+// dropOldest removes the oldest done record; only when every record is
+// unresolved does the oldest of those go (logged: its next tap starts again).
+func dropOldest(list []attempt) []attempt {
+	at := -1
+	for i, o := range list[:len(list)-1] { // never the record being written
+		if o.Done {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		at = 0
+		logf("dojo: attempt records full of unresolved sales; the oldest is forgotten")
+	}
+	return append(list[:at], list[at+1:]...)
+}
+
+// markDone flags the sale's record as finished, if it has one.
+func markDone(kv kvStore, event string) {
+	if a, ok := findAttempt(kv, event); ok && !a.Done {
+		a.Done = true
+		putAttempt(kv, a)
 	}
 }
 
@@ -167,6 +200,9 @@ type charger struct {
 	req   request
 	start time.Time
 	old   []string // finished sessions of the current intent (attempt.Old)
+	// reached: the checks passed and the sale's record was read. A refusal
+	// before that (bad amount, no reader) says nothing about an earlier tap.
+	reached bool
 }
 
 // save records where the sale stands.
@@ -284,7 +320,16 @@ func (c *charger) settle(intentID string) outcome {
 	return outcome{approved: true, ref: truncate(ref, maxRefLen), auth: in.Auth, tip: in.Tip}
 }
 
+// run is the sale; a final answer marks its record done (droppable).
 func (c *charger) run() outcome {
+	o := c.flow()
+	if c.reached && o.reason != declineUnknown {
+		markDone(c.kv, c.req.Event)
+	}
+	return o
+}
+
+func (c *charger) flow() outcome {
 	r := c.req
 	if r.Amount <= 0 {
 		return refused(declineInvalidAmt)
@@ -302,6 +347,7 @@ func (c *charger) run() outcome {
 		return refused("terminal_start_failed") // a constant key would replay an old sale
 	}
 
+	c.reached = true
 	seq, intent, session := 0, "", ""
 	if a, ok := findAttempt(c.kv, r.Event); ok {
 		// The till re-sends the same event id when the cashier taps Pay again:
