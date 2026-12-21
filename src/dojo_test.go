@@ -811,3 +811,37 @@ func TestShopTextNamesMyPaymentsPage(t *testing.T) {
 		}
 	}
 }
+
+// Nit 13: the plugin is GB only, so it charges GBP only; its declared locale is
+// the British English its one locale file holds; its scripts describe this
+// plugin (a wasm Dojo plugin), not the SumUp or asset-only template.
+func TestGBOnlyCurrencyLocaleAndScriptWording(t *testing.T) {
+	r := newRig(t)
+	if o := r.pay("e", refOK, 100, "EUR"); o.approved || o.reason != declineCurrency || len(r.f.reqs) != 0 {
+		t.Errorf("EUR on a GB-only plugin: want currency_unsupported before any call, got %+v %v", o, r.f.reqs)
+	}
+	raw, _ := os.ReadFile("../manifest.json")
+	var m struct {
+		Locales []string `json:"locales"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Locales) != 1 || m.Locales[0] != "en-GB" {
+		t.Errorf("locales = %v, want [en-GB] (GB only, British English text)", m.Locales)
+	}
+	for _, loc := range m.Locales {
+		if _, err := os.Stat("../locales/" + strings.SplitN(loc, "-", 2)[0] + ".json"); err != nil {
+			t.Errorf("declared locale %s has no locales/<language>.json file", loc)
+		}
+	}
+	for file, bad := range map[string]string{"publish.sh": "SumUp", "package.sh": "sset-only", "validate.sh": "sset-only"} {
+		b, err := os.ReadFile("../scripts/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), bad) {
+			t.Errorf("scripts/%s still says %q", file, bad)
+		}
+	}
+}
