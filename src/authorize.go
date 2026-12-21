@@ -441,10 +441,17 @@ func (c *charger) createSession(seq int, intent string) outcome {
 			// cashier. The record keeps the intent; the next tap reads it again.
 			return refused(declineUnknown)
 		}
-		if len(in.Sessions) > 0 {
-			return c.adopt(seq, intent, in.Sessions[len(in.Sessions)-1].ID)
+		// Only a session this sale has not already seen end is ours: the
+		// history of a reused intent also holds the declined one, in an
+		// order Dojo does not document [U].
+		id, ok := c.pick(in)
+		if !ok {
+			return refused(declineUnknown) // two candidates: cannot tell which is live
 		}
-		// No session on the intent: the request never arrived. One repeat.
+		if id != "" {
+			return c.adopt(seq, intent, id)
+		}
+		// No session of this try on the intent: the request never arrived. One repeat.
 	}
 	return refused(declineUnknown)
 }
