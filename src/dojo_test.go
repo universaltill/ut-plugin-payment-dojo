@@ -641,3 +641,30 @@ func loadLocale(t *testing.T) map[string]string {
 	}
 	return m
 }
+
+// ---- double-charge paths (Fable review 2026-12-21, S12-S15) ----
+
+// S12: the session-create reply is lost and the intent cannot be read. Dojo may
+// hold a live session, so the answer is outcome_unknown (never terminal_busy,
+// never a repeat that Dojo refuses because of our own session), the intent is
+// kept, and the next tap adopts that session instead of charging again.
+func TestLostSessionReplyAndUnreadableIntentIsUnknownAndTheNextTapAdopts(t *testing.T) {
+	r := newRig(t)
+	r.b.lose, r.b.loseN = "session_create", 1
+	r.b.drop = map[string]int{"intent_get": 1}
+	if o := r.pay("evt-1", refOK, 700, "GBP"); o.approved || o.reason != declineUnknown {
+		t.Fatalf("a session may be live at Dojo: want outcome_unknown, got %+v", o)
+	}
+	o := r.pay("evt-1", refOK, 700, "GBP")
+	if !o.approved {
+		t.Fatalf("the next tap must adopt the session Dojo holds, got %+v", o)
+	}
+	if r.count("POST /terminal-sessions") > 1 || r.count("POST /payment-intents") != 1 {
+		t.Fatalf("one intent and one session only (a second would be a second charge), got %v", r.f.reqs)
+	}
+	for _, in := range r.f.intents {
+		if in.Status == "Canceled" {
+			t.Fatal("the intent of a session that may be live must never be cancelled")
+		}
+	}
+}

@@ -101,6 +101,10 @@ type fakeDojo struct {
 	denyAll  int      // when set, every call answers this status (401: a bad key)
 	short    int64    // the captured amount is this much below the intent (a short capture)
 	termStat map[string]string
+	// nextScript, when set, is the script of the next session created (then cleared).
+	nextScript []string
+	// newestFirst lists terminalSessionHistory newest first: the order is not documented [U].
+	newestFirst bool
 }
 
 func newFake(t *testing.T) *fakeDojo {
@@ -146,7 +150,12 @@ func (f *fakeDojo) intentJSON(in *fIntent) map[string]any {
 	hist := []any{}
 	for _, sid := range in.Sessions {
 		s := f.sessions[sid]
-		hist = append(hist, map[string]any{"terminalSession": map[string]any{"id": s.ID, "status": s.Status, "terminalId": s.Term}})
+		h := map[string]any{"terminalSession": map[string]any{"id": s.ID, "status": s.Status, "terminalId": s.Term}}
+		if f.newestFirst {
+			hist = append([]any{h}, hist...)
+		} else {
+			hist = append(hist, h)
+		}
 	}
 	out := map[string]any{"id": in.ID, "status": in.Status, "captureMode": "Auto", "reference": in.Ref,
 		"amount": money(in.Amount, in.Cur), "tipsAmount": money(in.Tips, in.Cur),
@@ -257,6 +266,9 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 					problem(w, 409, "an active session exists")
 					return
 				}
+			}
+			if f.nextScript != nil {
+				sc, f.nextScript = f.nextScript, nil
 			}
 			s := &fSession{ID: f.id("ts"), Intent: pid, Term: term, Script: sc, Status: "InitiateRequested"}
 			f.sessions[s.ID] = s
@@ -372,6 +384,7 @@ type fakeBroker struct {
 	connect bool
 	lose    string // relay op whose reply is lost once AFTER the request reached Dojo
 	loseN   int
+	drop    map[string]int // relay op -> how many calls are lost BEFORE they reach Dojo
 	bind    *struct {
 		amount, maxRefund  int64
 		currency, refundPI string
@@ -419,6 +432,10 @@ func (b *fakeBroker) providerCall(provider, op string, in []byte) ([]byte, int32
 	b.log = append(b.log, op)
 	if b.down {
 		return nil, -3
+	}
+	if b.drop[op] > 0 {
+		b.drop[op]--
+		return b.refuse("provider_unavailable") // never reached Dojo, but the plugin cannot know that
 	}
 	if provider != "dojo" {
 		return nil, -4
