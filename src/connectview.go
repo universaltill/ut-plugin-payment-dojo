@@ -10,8 +10,16 @@ package main
 // field, no start and never sees a key.
 //
 // Only a whitelist of fields is read from an answer: a leaking engine is
-// dropped. The ops, the answer words and the "api_key" flow on the engine side
-// are [U] until the cloud implements them (it answers 501 not_supported today).
+// dropped. The answer words are core's (universal-till main,
+// internal/plugins/wasm_paybroker_connect.go "status", read 2026-12-21):
+// credential_source is the plugin's setting ("app" when connected) and
+// health.failure is paybroker.FailureRefused ("refused") when the cloud
+// reported the install needs_reconnect or mode_mismatch (custody.go).
+// GAP (core, not this plugin): for the api_key flow there is no till flow, so
+// nothing in core sets credential_source to "app" (only confirm and a flow
+// status do) and relay health learns the install state only from a flow
+// status. Until core reads the api_key grant state on "status", this card
+// says "not connected" for a connected shop and never shows "lost".
 
 import (
 	"encoding/json"
