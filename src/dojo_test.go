@@ -680,3 +680,33 @@ func TestManyDeclinesOfOneSaleStayDeclinesAndMoveToAFreshIntent(t *testing.T) {
 		t.Fatalf("one intent per %d tries, want 2 intents, got %d", maxOld+1, n)
 	}
 }
+
+// S13: on a reused intent the session history also holds the earlier declined
+// session. After a lost create reply the plugin must adopt only a session of
+// THIS try, whatever order Dojo lists them in [U], and never the old one.
+func TestLostSessionReplyOnAReusedIntentNeverAdoptsTheOldDeclinedSession(t *testing.T) {
+	t.Run("new session listed first", func(t *testing.T) {
+		r := newRig(t)
+		if o := r.pay("evt-1", refDec, 500, "GBP"); o.reason != declineCardDeclined {
+			t.Fatalf("setup: %+v", o)
+		}
+		r.f.newestFirst = true
+		r.f.nextScript = []string{"Initiated", "Initiated", "Captured"}
+		r.b.lose, r.b.loseN = "session_create", 1
+		if o := r.pay("evt-1", refDec, 500, "GBP"); !o.approved {
+			t.Fatalf("the new session captured: want approved, got %+v", o)
+		}
+	})
+	t.Run("create never reached Dojo", func(t *testing.T) {
+		r := newRig(t)
+		if o := r.pay("evt-1", refDec, 500, "GBP"); o.reason != declineCardDeclined {
+			t.Fatalf("setup: %+v", o)
+		}
+		r.f.nextScript = []string{"Initiated", "Initiated", "Captured"}
+		r.b.drop = map[string]int{"session_create": 1}
+		o := r.pay("evt-1", refDec, 500, "GBP")
+		if !o.approved || r.count("POST /terminal-sessions") != 2 {
+			t.Fatalf("no session of this try exists: one repeat, then approved; got %+v %v", o, r.f.reqs)
+		}
+	})
+}
