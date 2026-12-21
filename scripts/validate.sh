@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Validates the payment-plugin manifest: marketplace-required fields
-# (id/name/semver/permissions/locales), asset-only runtime, and exactly one
-# type="payment" entry with a trigger_event.
+# (id/name/semver/permissions/locales), a wasm runtime with its built module
+# (or "none"), and exactly one type="payment" entry with a trigger_event.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 - <<'PY'

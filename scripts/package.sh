@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Packages the plugin into the canonical marketplace release artifact:
 #   dist/<plugin-id>_<version>_universal.tar.gz
-# Asset-only plugin (runtime "none") => one universal artifact for every
-# os/arch. manifest.json sits at the archive root; no "./" members (the POS
+# A WASI module (runtime "wasm", bin/plugin.wasm) runs on every os/arch, so
+# one universal artifact. manifest.json sits at the archive root; no "./" members (the POS
 # importer rejects them as path traversal).
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -29,7 +29,7 @@ args=(
   --form "version=${VERSION}"
   --form "channel=${CHANNEL}"
   --form "expected_hash=${CHECKSUM}"
-  --form "release_notes=SumUp payment release ${VERSION}"
+  --form "release_notes=Dojo payment release ${VERSION}"
 )
 [ -n "${MARKETPLACE_LISTING_ID:-}" ] && args+=(--form "listing_id=${MARKETPLACE_LISTING_ID}")
 [ -n "${MARKETPLACE_UPLOAD_TOKEN:-}" ] && args+=(--header "Authorization: Bearer ${MARKETPLACE_UPLOAD_TOKEN}")

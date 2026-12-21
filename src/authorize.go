@@ -68,10 +68,11 @@ const (
 	iCanceled = "Canceled"
 )
 
-// currencyOK: Dojo's Money schema accepts GBP and EUR.
+// currencyOK: the plugin is GB only (manifest countries/markets), so it
+// charges GBP only. Dojo's Money schema also takes EUR; that waits until the
+// owner opens another country.
 func currencyOK(c string) bool {
-	c = strings.ToUpper(strings.TrimSpace(c))
-	return c == "GBP" || c == "EUR"
+	return strings.ToUpper(strings.TrimSpace(c)) == "GBP"
 }
 
 type outcome struct {
