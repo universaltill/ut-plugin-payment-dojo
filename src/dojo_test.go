@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -756,4 +757,37 @@ func TestReusedIntentMustMatchTheAmountAndSettleNeedsTheExactAmount(t *testing.T
 			}
 		}
 	})
+}
+
+// S15: an unresolved sale (outcome_unknown) must keep its record however many
+// other sales follow, or its next tap starts from zero and may charge twice
+// (whether Dojo honours idempotencyKey on intent create is [U]).
+func TestUnresolvedSaleKeepsItsRecordAfterManyOtherSales(t *testing.T) {
+	for _, noIdemp := range []bool{false, true} {
+		r := newRig(t)
+		r.f.noIdemp = noIdemp
+		ev := "evt-unknown-0000000000000000000000000000000000000000000000000000"
+		if o := r.pay(ev, refExp, 500, "GBP"); o.reason != declineUnknown {
+			t.Fatalf("setup: %+v", o)
+		}
+		const others = 150
+		for i := 0; i < others; i++ {
+			r.clk.t = r.clk.t.Add(time.Minute)
+			if o := r.pay(fmt.Sprintf("evt-%060d", i), refOK, 100, "GBP"); !o.approved {
+				t.Fatalf("sale %d: %+v", i, o)
+			}
+		}
+		if o := r.pay(ev, refExp, 500, "GBP"); o.approved || o.reason != declineUnknown {
+			t.Fatalf("noIdemp=%v: the unresolved sale stays unknown, got %+v", noIdemp, o)
+		}
+		if n := r.count("POST /payment-intents"); n != others+1 {
+			t.Fatalf("noIdemp=%v: no second intent for the unresolved sale, got %d intents", noIdemp, n)
+		}
+		if n := r.count("POST /terminal-sessions"); n != others+1 {
+			t.Fatalf("noIdemp=%v: no second session for the unresolved sale, got %d sessions", noIdemp, n)
+		}
+		if v := r.kv.m[attemptsKey]; len(v) > 60*1024 {
+			t.Fatalf("the record key must stay under the host's 64 KiB value cap, is %d B", len(v))
+		}
+	}
 }
