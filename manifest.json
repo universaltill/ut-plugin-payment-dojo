@@ -1,0 +1,222 @@
+{
+  "id": "com.universaltill.payment-dojo",
+  "name": "Dojo Card Terminal",
+  "version": "0.1.0",
+  "description": "Take card payments on your Dojo card machine. The till sends the amount to your Dojo machine through the Universal Till cloud (Dojo Pay at Counter); the customer taps or inserts the card on the machine. No card data and no Dojo key reach the till. A payment that cannot be confirmed is shown as unknown and never declined by guess; a refund goes back to the original payment. Connect your Dojo account in my.universaltill.com: open Payments, choose Dojo and paste your Dojo API key, then pick the machine under Settings, Payments, Card readers on the till.",
+  "author": "Universal Till",
+  "website": "https://universaltill.com",
+  "canonical_type": "payment",
+  "runtime": "wasm",
+  "device_arch": "any",
+  "min_pos_version": "0.43.0",
+  "countries": [
+    "GB"
+  ],
+  "markets": [
+    "GB"
+  ],
+  "permissions": [
+    "pos.tender",
+    "events:receive",
+    "net:payment_broker",
+    "storage",
+    "ui:page",
+    "ui:slot:payments.providers"
+  ],
+  "locales": [
+    "en-GB"
+  ],
+  "entries": [
+    {
+      "type": "payment",
+      "key": "dojo",
+      "label": "Card (Dojo)",
+      "sort_order": 6,
+      "trigger_event": "payment.dojo.requested",
+      "config": {
+        "connect": {
+          "source_setting": "credential_source",
+          "custody": "relay",
+          "relay_refund": {
+            "op": "refund",
+            "ref": "/params/id"
+          }
+        }
+      }
+    },
+    {
+      "type": "page",
+      "key": "setup",
+      "label": "payment_dojo.connect.title",
+      "route": "/plugin/com.universaltill.payment-dojo/setup",
+      "view": "com.universaltill.payment-dojo.setup",
+      "slot": "payments.providers"
+    }
+  ],
+  "entrypoint": "./bin/plugin.wasm",
+  "hooks": [
+    {
+      "event": "payment.dojo.authorize",
+      "action": "dojo.authorize"
+    },
+    {
+      "event": "payment.dojo.requested",
+      "action": "dojo.settled"
+    },
+    {
+      "event": "payment.dojo.refund",
+      "action": "dojo.refund"
+    },
+    {
+      "event": "payment.dojo.readers",
+      "action": "dojo.readers"
+    },
+    {
+      "event": "ui.view.ask",
+      "action": "setup.view"
+    },
+    {
+      "event": "ui.action.ask",
+      "action": "setup.action"
+    }
+  ],
+  "settings": [
+    {
+      "key": "credential_source",
+      "default_value": "none",
+      "scope": "global",
+      "label": "payment_dojo.credential_source.label",
+      "help": "payment_dojo.credential_source.help"
+    }
+  ],
+  "connect": {
+    "provider": "dojo",
+    "flow": "api_key",
+    "kind": "card_reader",
+    "custody": "relay",
+    "labels": {
+      "name": "Dojo"
+    },
+    "partner_params": [
+      "software_house_id",
+      "reseller_id"
+    ],
+    "headers": {
+      "version": "2026-02-27"
+    },
+    "call_auth": {
+      "kind": "api_key_header",
+      "header": "Authorization",
+      "prefix": "Basic "
+    },
+    "environments": {
+      "test": {
+        "mode": "test",
+        "api_base": "https://api.dojo.tech",
+        "hosts": [
+          "api.dojo.tech"
+        ],
+        "key_prefixes": [
+          "sk_sandbox_"
+        ]
+      },
+      "live": {
+        "mode": "live",
+        "api_base": "https://api.dojo.tech",
+        "hosts": [
+          "api.dojo.tech"
+        ],
+        "key_prefixes": [
+          "sk_prod_"
+        ]
+      }
+    },
+    "validate": {
+      "method": "GET",
+      "path": "/terminals",
+      "auth": "token"
+    },
+    "relay": {
+      "terminals_list": {
+        "method": "GET",
+        "path": "/terminals",
+        "query": [
+          "statuses"
+        ],
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "intent_create": {
+        "method": "POST",
+        "path": "/payment-intents",
+        "body_max": 2048,
+        "idempotency_header": "idempotencyKey",
+        "roles": [
+          "main",
+          "additional"
+        ],
+        "binding": "authorize",
+        "amount": "/amount/value",
+        "currency": "/amount/currencyCode"
+      },
+      "intent_get": {
+        "method": "GET",
+        "path": "/payment-intents/{param:id}",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "intent_cancel": {
+        "method": "DELETE",
+        "path": "/payment-intents/{param:id}",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "session_create": {
+        "method": "POST",
+        "path": "/terminal-sessions",
+        "body_max": 1024,
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "session_get": {
+        "method": "GET",
+        "path": "/terminal-sessions/{param:id}",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "session_cancel": {
+        "method": "PUT",
+        "path": "/terminal-sessions/{param:id}/cancel",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "refund": {
+        "method": "POST",
+        "path": "/payment-intents/{param:id}/refunds",
+        "body_max": 1024,
+        "idempotency_header": "idempotencyKey",
+        "roles": [
+          "main"
+        ],
+        "binding": "refund",
+        "amount": "/amount"
+      }
+    },
+    "partner_headers": {
+      "software-house-id": "software_house_id",
+      "reseller-id": "reseller_id"
+    }
+  }
+}
