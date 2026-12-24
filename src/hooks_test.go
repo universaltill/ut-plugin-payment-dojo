@@ -430,3 +430,14 @@ func TestATypedTIDFindsItsMachine(t *testing.T) {
 		}
 	}
 }
+
+// Only the machine list was asked for: nothing is on a machine, so the sale is
+// not locked.
+func TestATypedTIDWithoutAnAnswerIsNotAnUnknownPayment(t *testing.T) {
+	r := newRig(t)
+	r.opts = allOn
+	r.b.down = true
+	if o := r.pay("a", tidOf(termOK), 500, "GBP"); o.reason != declineNetwork {
+		t.Fatalf("got %+v", o)
+	}
+}

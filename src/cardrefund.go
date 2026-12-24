@@ -15,7 +15,10 @@ package main
 // answer of a create that was lost can never be looked up for an unlinked
 // refund: it stays unknown. A matched one shows on the original payment.
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 type cardRefundRecord struct {
 	ID      string `json:"id"`
@@ -81,7 +84,7 @@ func cardRefund(b brokerAPI, clk clock, st blobStore, opts options, unlinked, ma
 	}
 	reader, why := c.resolveReader(p.ReaderID)
 	if why != "" {
-		if why == declineUnknown {
+		if why == declineNetwork {
 			why = declineNotSent
 		}
 		return "", why
@@ -98,7 +101,8 @@ func cardRefund(b brokerAPI, clk clock, st blobStore, opts options, unlinked, ma
 		if why := f.check(&legRecord{Ref: p.TransactionRef, Amount: p.Amount}); why != "" {
 			return "", why
 		}
-		if others, err := openOn(st, p.TransactionRef, ev.ID); err != nil || len(others) > 0 {
+		others, err := othersOn(st, p.TransactionRef, ev.ID)
+		if err != nil || slices.ContainsFunc(others, otherLeg.open) {
 			return "", declineNotSent
 		}
 		op, rec.Ref = opMatchedCard, p.TransactionRef

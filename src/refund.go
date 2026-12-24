@@ -133,7 +133,7 @@ func refundMain(b brokerAPI, clk clock, st blobStore, ev event) (ref, reason str
 	legs, why := planLegs(ev.Payload)
 	owed := false // an earlier call of this refund may have moved money the till does not know of
 	for _, l := range rec.Legs {
-		owed = owed || l.State == legSent || l.State == legTaken || l.State == legDone || l.Heir && l.State == legPrepared
+		owed = owed || l.State == legSent || l.State == legTaken || l.State == legShown || l.State == legDone || l.Heir && l.State == legPrepared
 	}
 	if owed && (why != "" || !samePlan(rec.Legs, legs)) {
 		return "", declineUnknown // a refusal of the repeat says nothing about the first call
@@ -265,22 +265,25 @@ func (f *refunder) check(l *legRecord) string {
 	if why != "" {
 		return why
 	}
-	if in.Status != iCaptured {
-		return declineRefundDenied // Created, Authorized, Reversed or already fully Refunded
+	if in.Status != iCaptured && in.Status != iRefunded {
+		return declineRefundDenied // Created, Authorized, Reversed or a new word
 	}
 	if f.p.Currency != "" && !strings.EqualFold(in.Currency, f.p.Currency) {
 		return declineBadRefundAmt
 	}
 	l.Base = in.Refunded
-	others, err := openOn(f.st, l.Ref, f.rec.ID)
+	others, err := othersOn(f.st, l.Ref, f.rec.ID)
 	if err != nil {
 		return declineNotSent
 	}
-	if l.Amount > in.taken()-in.Refunded {
+	if in.Status == iRefunded || l.Amount > in.taken()-in.Refunded {
 		for _, o := range others {
 			if o.State == legSent && o.Amount == l.Amount && in.Refunded > o.Base {
 				return "" // an open refund of this amount shows: settleOthers decides
 			}
+		}
+		if in.Status == iRefunded {
+			return declineRefundDenied
 		}
 		return declineBadRefundAmt
 	}
@@ -309,9 +312,13 @@ func (in intentState) taken() int64 {
 //     over its idempotency key, so together they pay once;
 //   - one of another amount: only when Dojo shows exactly that money is it
 //     over. Otherwise this one is not sent, however long ago the other was.
+//
+// At last: money that went back and that neither the till booked nor a record
+// here explains (another till, Dojo's portal). If this refund could be that
+// money, it is not sent.
 func (f *refunder) settleOthers(i int) string {
 	l := &f.rec.Legs[i]
-	others, err := openOn(f.st, l.Ref, f.rec.ID)
+	others, err := othersOn(f.st, l.Ref, f.rec.ID)
 	if err != nil {
 		return declineNotSent
 	}
@@ -321,7 +328,14 @@ func (f *refunder) settleOthers(i int) string {
 			booked = *o.RefundedAmount
 		}
 	}
+	explained := int64(0)
 	for _, o := range others {
+		if o.State == legShown {
+			explained += o.Amount
+		}
+		if !o.open() {
+			continue
+		}
 		if f.clk.now().Sub(time.Unix(o.Last, 0)) < callAlive {
 			return declineNotSent
 		}
@@ -329,23 +343,30 @@ func (f *refunder) settleOthers(i int) string {
 			continue // that call was stopped before it sent anything
 		}
 		shown := l.Base > o.Base
+		end := legShown
 		switch {
 		case shown && booked == l.Base:
 			// Everything Dojo shows is booked: the old one is over, this is a real new one.
+			end = legTaken // its money is in the till's books
 		case o.Amount == l.Amount && !l.Heir:
+			end = legTaken
 			l.Key, l.Base, l.At, l.Heir = o.Key, o.Base, o.At, true
 			if f.save() != nil {
 				l.Heir = false
 				return declineNotSent
 			}
 		case o.Amount != l.Amount && l.Base == o.Base+o.Amount:
-			// Exactly the old one shows: over.
+			explained += o.Amount // exactly the old one shows: over
 		default:
 			return declineNotSent
 		}
-		if closeLeg(f.st, f.clk, o) != nil {
+		if closeLeg(f.st, f.clk, o, end) != nil {
 			return declineNotSent
 		}
+	}
+	if booked >= 0 && !l.Heir && l.Base-booked-explained >= l.Amount {
+		logf("dojo: refund not sent: money went back that this till did not book (%s)", maskRef(l.Ref))
+		return declineNotSent
 	}
 	return ""
 }
@@ -354,7 +375,7 @@ func (f *refunder) settleOthers(i int) string {
 func (f *refunder) send(i int) string {
 	l := &f.rec.Legs[i]
 	repeat := l.State == legSent || l.Heir // money may have moved with this key
-	if l.State == legTaken {
+	if l.State == legTaken || l.State == legShown {
 		return declineUnknown // a later refund settled it: a person decides
 	}
 	if repeat {

@@ -52,6 +52,7 @@ const (
 	declineOffline      = "reader_offline"
 	declineCardDeclined = "card_declined"
 	declineStorage      = "storage_error" // no record could be kept: nothing was sent
+	declineNetwork      = "network_error" // Dojo not reached before anything was sent
 	declineNoHold       = "hold_not_supported"
 )
 

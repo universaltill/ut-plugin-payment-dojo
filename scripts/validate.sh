@@ -4,9 +4,10 @@
 # (or "none"), and exactly one type="payment" entry with a trigger_event.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python3 - <<'PY'
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts python3 - "${1:-manifest.json}" <<'PY'
 import json, os, re, sys
-m = json.load(open("manifest.json"))
+from check_connect import check as check_connect
+m = json.load(open(sys.argv[1]))
 errs = []
 if not re.match(r'^[a-z0-9]+([.-][a-z0-9]+)*$', m.get("id","")): errs.append("bad id")
 if not m.get("name"): errs.append("missing name")
@@ -27,6 +28,7 @@ else:
     if not pays[0].get("key"): errs.append("payment entry missing key")
     if not pays[0].get("label"): errs.append("payment entry missing label")
     if not pays[0].get("trigger_event"): errs.append("payment entry missing trigger_event")
+errs += check_connect(m.get("connect") or {}) # the cloud refuses the whole block over one of these
 if errs:
     print("FAIL: " + "; ".join(errs)); sys.exit(1)
 print(f"ok {m['id']} v{m['version']}")

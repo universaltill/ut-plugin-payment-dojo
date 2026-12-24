@@ -150,12 +150,15 @@ func (c *charger) resolveReader(id string) (reader, reason string) {
 		return "", declineInvalidReader // not a machine id this plugin listed
 	}
 	if !c.canCall() {
-		return "", declineUnknown
+		return "", declineNetwork
 	}
 	terms, why := listTerminals(c.b, id)
 	switch {
 	case why != "":
-		return "", brokerDecline(why)
+		if reason = brokerDecline(why); reason == declineUnknown {
+			reason = declineNetwork // only the list was asked for: nothing is on a machine
+		}
+		return "", reason
 	case len(terms) != 1:
 		return "", declineInvalidReader
 	}

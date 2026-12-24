@@ -15,8 +15,11 @@ const (
 	legPrepared = "prepared" // written, Dojo not asked
 	legSent     = "sent"     // written before Dojo is asked: open until it is known
 	legDone     = "done"
-	legVoid     = "void"  // proven: this try moved no money, and the till was told
-	legTaken    = "taken" // closed by a later refund of the same payment (settleOther); the till was never told
+	legVoid     = "void" // proven: this try moved no money, and the till was told
+	// Closed by a later refund of the same payment (settleOthers); the till
+	// was never told how this one ended:
+	legTaken = "taken" // the later one took over its key and its money
+	legShown = "shown" // Dojo shows its money beside the later one's
 )
 
 type legRecord struct {
@@ -74,19 +77,21 @@ func saveRefund(st blobStore, clk clock, r refundRecord) error {
 	return err
 }
 
-// openLeg is an open leg of ANOTHER refund on the same payment.
-type openLeg struct {
+// otherLeg is a leg of ANOTHER refund on the same payment.
+type otherLeg struct {
 	id  string // that refund's event id
 	leg int
 	legRecord
 }
 
-func openOn(st blobStore, ref, notID string) ([]openLeg, error) {
+func (o otherLeg) open() bool { return o.State == legPrepared || o.State == legSent }
+
+func othersOn(st blobStore, ref, notID string) ([]otherLeg, error) {
 	names, err := st.list()
 	if err != nil {
 		return nil, err
 	}
-	var out []openLeg
+	var out []otherLeg
 	for _, n := range names {
 		h, ok := strings.CutPrefix(n, refundIndex(ref))
 		if !ok {
@@ -101,8 +106,8 @@ func openOn(st blobStore, ref, notID string) ([]openLeg, error) {
 			continue // an index file whose record was never written: nothing was sent
 		}
 		for i, l := range r.Legs {
-			if l.Ref == ref && (l.State == legPrepared || l.State == legSent) {
-				out = append(out, openLeg{r.ID, i, l})
+			if l.Ref == ref {
+				out = append(out, otherLeg{r.ID, i, l})
 			}
 		}
 	}
@@ -110,11 +115,11 @@ func openOn(st blobStore, ref, notID string) ([]openLeg, error) {
 }
 
 // closeLeg ends another refund's open leg, on the newest version of its record.
-func closeLeg(st blobStore, clk clock, o openLeg) error {
+func closeLeg(st blobStore, clk clock, o otherLeg, state string) error {
 	r, found, err := loadRefund(st, o.id)
 	if err != nil || !found || o.leg >= len(r.Legs) {
 		return errors.Join(err, errors.New("the refund record is gone"))
 	}
-	r.Legs[o.leg].State = legTaken
+	r.Legs[o.leg].State = state
 	return saveRefund(st, clk, r)
 }

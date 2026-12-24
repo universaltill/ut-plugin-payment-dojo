@@ -1,0 +1,6 @@
+Dojo has not confirmed Universal Till as a partner, and no test against the
+Dojo sandbox has run (ut-docs#8546, #8581). While this file exists nothing in
+this repository tags, releases or uploads a version: merging to main cannot
+publish the plugin. Delete the file in the pull request that is meant to be
+the first real release. Approval in the marketplace stays a separate decision
+of a person (repository variable AUTO_APPROVE must stay false).

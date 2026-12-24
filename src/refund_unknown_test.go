@@ -295,3 +295,60 @@ func TestRefundLeavesNoIdInTheLog(t *testing.T) {
 		}
 	}
 }
+
+// The WHOLE payment went back, the answer was lost, and the cashier refunds it
+// again under a new id: Dojo now calls the payment Refunded.
+func TestAFullRefundWithALostAnswerCanBeSettledByANewOne(t *testing.T) {
+	r := newRig(t)
+	pi := r.sell("s1", 1000)
+	r.b.lose, r.b.loseN = "refund", 1
+	if _, reason := r.refund("rf-1", one(pi, 1000, 1000, 0)); reason != declineUnknown {
+		t.Fatal(reason)
+	}
+	r.later()
+	if _, reason := r.refund("rf-2", one(pi, 1000, 1000, 0)); reason != "" || r.refunded(pi) != 1000 {
+		t.Fatalf("got %q, %d", reason, r.refunded(pi))
+	}
+	if _, reason := r.refund("rf-3", one(pi, 1000, 1000, 1000)); reason != declineRefundDenied {
+		t.Fatalf("nothing is left: %q", reason)
+	}
+}
+
+// Money went back that this till did not book (another till, Dojo's portal). A
+// refund that this money could already be is not sent; a larger one is.
+func TestMoneyTheTillDidNotBookStopsARefundItCouldBe(t *testing.T) {
+	for _, c := range []struct {
+		amount, booked int64
+		want           string
+	}{{300, 0, declineNotSent}, {200, 0, declineNotSent}, {400, 0, ""}, {300, 300, ""}, {100, 250, ""}} {
+		r := newRig(t)
+		pi := r.sell("s1", 1000)
+		r.f.intents[pi].Refunded = 300 // not by this till
+		if _, reason := r.refund("rf", one(pi, c.amount, 1000, c.booked)); reason != c.want {
+			t.Errorf("%+v: got %q", c, reason)
+		}
+	}
+	// The till cannot say what it booked: nothing is compared.
+	r := newRig(t)
+	pi := r.sell("s1", 1000)
+	r.f.intents[pi].Refunded = 300
+	if _, reason := r.refund("rf", one(pi, 300, 1000)); reason != "" {
+		t.Errorf("got %q", reason)
+	}
+}
+
+// A lost refund that a later one found on the payment explains its money for good.
+func TestMoneyOfAFoundRefundDoesNotStopLaterOnes(t *testing.T) {
+	r := newRig(t)
+	pi := r.sell("s1", 1000)
+	r.b.lose, r.b.loseN = "refund", 1
+	_, _ = r.refund("rf-1", one(pi, 300, 1000, 0))
+	r.later()
+	if _, reason := r.refund("rf-2", one(pi, 200, 1000, 0)); reason != "" {
+		t.Fatal(reason)
+	}
+	r.later()
+	if _, reason := r.refund("rf-3", one(pi, 100, 1000, 200)); reason != "" || r.refunded(pi) != 600 {
+		t.Fatalf("got %q, %d", reason, r.refunded(pi))
+	}
+}
