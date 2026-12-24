@@ -1,7 +1,8 @@
 """The limits of the cloud's connect parser that this manifest can break.
 
 Copied from ut-cloud pkg/manifest/connect.go (validateRelay, validatePairing and
-the key names of its structs; read 2026-12-24 at 52ccfc3ef). The parser refuses
+the key names of its structs; read 2026-12-24 at 52ccfc3ef; closed refund
+bodies: branch of ut-docs#8548 at aad7598fc). The parser refuses
 unknown keys, and a block it refuses must never be released. This is a copy: the
 real check is the cloud's own parser when a release is approved. Same copy as in ut-plugin-payment-teya.
 A key that a newer parser knows is added here only after that parser is live.
@@ -17,6 +18,7 @@ PAIRING = set("kind transport start status pairing_id user_code state states ter
               "one_time_result".split())
 RELAY = set("method path query body_max idempotency_header roles binding amount currency transport account_field "
             "account_query tip body_fields body_const fallback".split())
+KIND = {"sessiontype", "transactiontype", "paymenttype", "requesttype", "operation", "operationtype"}
 STATES = {"waiting", "connected", "expired", "failed", "cancelled"}
 
 
@@ -89,6 +91,17 @@ def check(c):
             for x, v in op.get("body_const", {}).items():
                 if x not in f or not 0 < len(v) <= 64:
                     bad(f"body_const {x}")
+            for x in f:
+                kind = x.rsplit("/", 1)[-1].lower().replace("_", "")
+                if kind not in KIND:
+                    continue
+                v = op.get("body_const", {}).get(x)
+                if v is None:
+                    bad(f"body field {x} picks the kind of request: pin it in body_const")
+                elif b != "refund" and "refund" in v.lower():
+                    bad(f"body_const {x} is a refund: only an op with the refund binding may carry one")
+        if b == "refund" and body and not f:
+            bad("a refund body needs body_fields (a closed list)")
         if op.get("tip") and b != "authorize":
             bad("tip needs the authorize binding")
         if op.get("account_query") in q or (op.get("account_query") and not NAME.match(op["account_query"])):

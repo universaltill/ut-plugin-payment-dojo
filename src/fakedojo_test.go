@@ -527,15 +527,17 @@ func (f *fakeDojo) advance(s *fSession) {
 // ---- the broker ----
 
 type relayOpSpec struct {
-	Method      string   `json:"method"`
-	Path        string   `json:"path"`
-	Query       []string `json:"query"`
-	BodyMax     int      `json:"body_max"`
-	Idempotency string   `json:"idempotency_header"`
-	Binding     string   `json:"binding"`
-	Amount      string   `json:"amount"`
-	Currency    string   `json:"currency"`
-	Roles       []string `json:"roles"`
+	Method      string            `json:"method"`
+	Path        string            `json:"path"`
+	Query       []string          `json:"query"`
+	BodyMax     int               `json:"body_max"`
+	Idempotency string            `json:"idempotency_header"`
+	Binding     string            `json:"binding"`
+	Amount      string            `json:"amount"`
+	Currency    string            `json:"currency"`
+	Roles       []string          `json:"roles"`
+	BodyFields  []string          `json:"body_fields"`
+	BodyConst   map[string]string `json:"body_const"`
 }
 
 type manifestFile struct {
@@ -591,8 +593,11 @@ var (
 // allowUndeclared adds the relay ops a till seam would need (they are listed in
 // docs/capability-matrix.md and are NOT in the manifest).
 func (b *fakeBroker) allowUndeclared() {
-	b.m.Connect.Relay[opRaiseHold] = relayOpSpec{Method: "POST", Path: "/payment-intents/{param:id}/amount", BodyMax: 256}
-	b.m.Connect.Relay[opMatchedCard] = relayOpSpec{Method: "POST", Path: "/terminal-sessions", BodyMax: 1024}
+	b.m.Connect.Relay[opRaiseHold] = relayOpSpec{Method: "POST", Path: "/payment-intents/{param:id}/amount", BodyMax: 256,
+		BodyFields: []string{"/amount/value", "/amount/currencyCode"}}
+	b.m.Connect.Relay[opMatchedCard] = relayOpSpec{Method: "POST", Path: "/terminal-sessions", BodyMax: 1024,
+		BodyFields: []string{"/terminalId", "/details/sessionType", "/details/matchedRefund/paymentIntentId", "/details/matchedRefund/amount/value", "/details/matchedRefund/amount/currencyCode"},
+		BodyConst:  map[string]string{"/details/sessionType": "MatchedRefund"}}
 }
 
 func (b *fakeBroker) refuse(code string) ([]byte, int32) {
@@ -607,6 +612,19 @@ func ptr(m map[string]any, p string) any {
 		cur = mm[part]
 	}
 	return cur
+}
+
+// leaves are the JSON pointers of a body's values.
+func leaves(m map[string]any, at string) map[string]bool {
+	out := map[string]bool{}
+	for k, v := range m {
+		if sub, ok := v.(map[string]any); ok && len(sub) > 0 {
+			maps.Copy(out, leaves(sub, at+"/"+k))
+		} else {
+			out[at+"/"+k] = true
+		}
+	}
+	return out
 }
 
 func contains(l []string, s string) bool {
@@ -678,6 +696,19 @@ func (b *fakeBroker) providerCall(provider, op string, in []byte) ([]byte, int32
 		j, _ := json.Marshal(env.Body)
 		if spec.BodyMax == 0 || len(j) > spec.BodyMax {
 			return b.refuse("invalid_request")
+		}
+		if len(spec.BodyFields) == 0 {
+			b.f.t.Errorf("%s: an open body", op) // every body of this plugin is a closed list
+		}
+		for p := range leaves(env.Body, "") {
+			if !contains(spec.BodyFields, p) {
+				return b.refuse("invalid_request")
+			}
+		}
+		for p, want := range spec.BodyConst {
+			if ptr(env.Body, p) != want {
+				return b.refuse("invalid_request")
+			}
 		}
 		body = env.Body
 		b.sent = append(b.sent, op+" "+string(j))

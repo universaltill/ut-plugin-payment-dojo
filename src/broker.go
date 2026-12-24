@@ -40,15 +40,19 @@ type clock interface {
 const (
 	opTerminalsList = "terminals_list"
 	opIntentCreate  = "intent_create"
-	opIntentGet     = "intent_get"
-	opIntentCancel  = "intent_cancel"
-	opSessionCreate = "session_create"
-	opSessionGet    = "session_get"
-	opSessionCancel = "session_cancel"
-	opRefund        = "refund"
-	opSignature     = "session_signature"
-	opCapture       = "intent_capture"
-	opReversal      = "intent_reversal"
+	// The same Dojo call with other closed bodies: an ordinary sale can carry
+	// neither a hold nor a tip question.
+	opIntentCreateTips = "intent_create_tips"
+	opIntentCreateHold = "intent_create_hold"
+	opIntentGet        = "intent_get"
+	opIntentCancel     = "intent_cancel"
+	opSessionCreate    = "session_create"
+	opSessionGet       = "session_get"
+	opSessionCancel    = "session_cancel"
+	opRefund           = "refund"
+	opSignature        = "session_signature"
+	opCapture          = "intent_capture"
+	opReversal         = "intent_reversal"
 
 	// No till seam yet (ut-docs#8576, #8577): these ops are NOT in the
 	// manifest, so the cloud refuses them. docs/capability-matrix.md.
@@ -160,17 +164,17 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 	switch op {
 	case opTerminalsList:
 		return relayEnv{}, ""
-	case opIntentCreate:
+	case opIntentCreate, opIntentCreateTips, opIntentCreateHold:
 		body := map[string]any{
 			"amount":      moneyBody(num(m, "amount_minor"), str(m, "currency")),
 			"reference":   str(m, "merchant_reference"),
 			"captureMode": "Auto",
 		}
-		if m["hold"] == true {
+		if op == opIntentCreateHold {
 			// Required for Manual: what happens to a hold nobody captures.
 			body["captureMode"], body["autoExpireAction"], body["autoExpireIn"] = "Manual", "Release", holdLife
 		}
-		if m["tips"] == true {
+		if op == opIntentCreateTips {
 			body["config"] = map[string]any{"payment": map[string]any{"tipsAllowed": true}}
 		}
 		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: body}, ""
@@ -273,7 +277,7 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 	}
 	out := map[string]any{}
 	switch op {
-	case opIntentCreate:
+	case opIntentCreate, opIntentCreateTips, opIntentCreateHold:
 		out["id"], out["status"] = str(m, "id"), str(m, "status")
 	case opIntentGet, opIntentCancel:
 		out["id"], out["status"] = str(m, "id"), str(m, "status")

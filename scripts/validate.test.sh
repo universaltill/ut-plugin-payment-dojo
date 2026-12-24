@@ -22,5 +22,8 @@ check "body too big" 'c["relay"]["intent_create"]["body_max"] = 16385' "body_max
 check "no role" 'c["relay"]["refund"]["roles"] = []' "roles"
 check "a bound op without a key" 'del c["relay"]["refund"]["idempotency_header"]' "idempotency_header"
 check "a key the parser does not know" 'c["relay"]["refund"]["note"] = "x"' "unknown key"
+check "an open refund body" 'del c["relay"]["refund"]["body_fields"]' "a refund body needs body_fields"
+check "a session type that is not pinned" 'del c["relay"]["session_create"]["body_const"]' "pin it in body_const"
+check "a refund in an op without the refund binding" 'c["relay"]["session_create"]["body_const"]["/details/sessionType"] = "UnlinkedRefund"' "only an op with the refund binding"
 check "too many ops" 'c["relay"].update({"op_%d" % i: c["relay"]["intent_get"] for i in range(20)})' "at most 24"
 exit $fail

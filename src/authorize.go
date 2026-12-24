@@ -583,8 +583,13 @@ func (c *charger) createIntent() (outcome, bool) {
 		"amount_minor":       r.Amount,
 		"currency":           strings.ToUpper(r.Currency),
 		"merchant_reference": shortRef("sale", r.Event, seq),
-		"hold":               r.Hold,
-		"tips":               c.opts.machineTips && !r.Hold,
+	}
+	op := opIntentCreate
+	switch {
+	case r.Hold:
+		op = opIntentCreateHold
+	case c.opts.machineTips:
+		op = opIntentCreateTips
 	}
 	var raw []byte
 	var ok bool
@@ -592,7 +597,7 @@ func (c *charger) createIntent() (outcome, bool) {
 		if !c.canCall() {
 			return refused(declineUnknown), false
 		}
-		raw, ok = call(c.b, opIntentCreate, body)
+		raw, ok = call(c.b, op, body)
 		if ok && !isLostReply(raw) {
 			break
 		}

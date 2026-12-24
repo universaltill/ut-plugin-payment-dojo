@@ -601,7 +601,7 @@ func TestManifestDeclaresGBRelayCustodyAndOnlyTheOpsTheCodeUses(t *testing.T) {
 		t.Errorf("entry connect: %v", entry)
 	}
 	used := []string{opTerminalsList, opIntentCreate, opIntentGet, opIntentCancel, opSessionCreate, opSessionGet, opSessionCancel, opRefund,
-		opSignature, opCapture, opReversal}
+		opSignature, opCapture, opReversal, opIntentCreateTips, opIntentCreateHold}
 	relay := conn["relay"].(map[string]any)
 	if len(relay) != len(used) {
 		t.Errorf("manifest lists %d ops, code uses %d (least privilege: list only what is used)", len(relay), len(used))
