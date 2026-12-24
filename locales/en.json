@@ -19,5 +19,11 @@
   "payment_dojo.connect.notice.not_configured": "Dojo is not set up on our side yet. Please try later.",
   "payment_dojo.connect.notice.not_approved": "A manager PIN is needed for this.",
   "payment_dojo.connect.notice.disconnect_failed": "Could not disconnect. Dojo is still connected.",
-  "payment_dojo.connect.notice.failed": "That did not work. Nothing was changed. Try again."
+  "payment_dojo.connect.notice.failed": "That did not work. Nothing was changed. Try again.",
+  "payment_dojo.tips_on_machine.label": "Allow tips on the card machine",
+  "payment_dojo.tips_on_machine.help": "Tells Dojo that the customer may add a tip on the card machine. The till adds the tip to the sale.",
+  "payment_dojo.tips_on_machine.opt.no": "No",
+  "payment_dojo.tips_on_machine.opt.yes": "Yes",
+  "payment_dojo.capabilities_preview.label": "New Dojo functions (test)",
+  "payment_dojo.capabilities_preview.help": "Switches on functions that were not tested with Dojo yet. Leave it on false."
 }

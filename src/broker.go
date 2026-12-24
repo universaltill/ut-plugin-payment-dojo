@@ -46,6 +46,15 @@ const (
 	opSessionGet    = "session_get"
 	opSessionCancel = "session_cancel"
 	opRefund        = "refund"
+	opSignature     = "session_signature"
+	opCapture       = "intent_capture"
+	opReversal      = "intent_reversal"
+
+	// No till seam yet (ut-docs#8576, #8577): these ops are NOT in the
+	// manifest, so the cloud refuses them. docs/capability-matrix.md.
+	opRaiseHold    = "intent_amount"
+	opMatchedCard  = "session_refund_matched"
+	opUnlinkedCard = "session_refund_unlinked"
 
 	provider   = "dojo"
 	apiVersion = "2026-02-27" // the API version this plugin was written against (the cloud sends the header)
@@ -64,6 +73,8 @@ func errCode(raw []byte) string {
 	}
 	return e.Error.Code
 }
+
+func decode(raw []byte, into any) error { return json.Unmarshal(raw, into) }
 
 func errBody(code string) []byte { return []byte(`{"error":{"code":"` + code + `"}}`) }
 
@@ -101,6 +112,9 @@ func call(b brokerAPI, op string, in any) (raw []byte, ok bool) {
 	}
 	if json.Unmarshal(out, &a) != nil || a.Status == 0 {
 		return nil, false
+	}
+	if op == opTerminalsList && a.Status == 200 {
+		return terminalsAnswer(a.Body, str(m, "tid")), true
 	}
 	return fromRelay(op, a.Status, a.Body), true
 }
@@ -150,12 +164,51 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 	case opTerminalsList:
 		return relayEnv{}, ""
 	case opIntentCreate:
-		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: map[string]any{
+		body := map[string]any{
 			"amount":      moneyBody(num(m, "amount_minor"), str(m, "currency")),
 			"reference":   str(m, "merchant_reference"),
 			"captureMode": "Auto",
-		}}, ""
-	case opIntentGet, opIntentCancel, opSessionGet, opSessionCancel:
+		}
+		if m["hold"] == true {
+			// Required for Manual: what happens to a hold nobody captures.
+			body["captureMode"], body["autoExpireAction"], body["autoExpireIn"] = "Manual", "Release", holdLife
+		}
+		if m["tips"] == true {
+			body["config"] = map[string]any{"payment": map[string]any{"tipsAllowed": true}}
+		}
+		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: body}, ""
+	case opSignature:
+		if needID() {
+			return relayEnv{}, "invalid_request"
+		}
+		return relayEnv{Params: map[string]string{"id": id}, Body: map[string]any{"accepted": m["accepted"] == true}}, ""
+	case opCapture:
+		if needID() || num(m, "amount_minor") <= 0 {
+			return relayEnv{}, "invalid_request"
+		}
+		return relayEnv{Params: map[string]string{"id": id}, Body: map[string]any{"amount": num(m, "amount_minor")}}, ""
+	case opRaiseHold:
+		if needID() || num(m, "amount_minor") <= 0 {
+			return relayEnv{}, "invalid_request"
+		}
+		return relayEnv{Params: map[string]string{"id": id},
+			Body: map[string]any{"amount": moneyBody(num(m, "amount_minor"), str(m, "currency"))}}, ""
+	case opMatchedCard, opUnlinkedCard:
+		term, ok := dojoTerminal(str(m, "terminal_id"))
+		if !ok {
+			return relayEnv{}, "invalid_reader"
+		}
+		amount := moneyBody(num(m, "amount_minor"), str(m, "currency"))
+		det := map[string]any{"sessionType": "UnlinkedRefund", "unlinkedRefund": map[string]any{"amount": amount}}
+		if op == opMatchedCard {
+			if !idRe.MatchString(str(m, "intent_id")) {
+				return relayEnv{}, "invalid_request"
+			}
+			det = map[string]any{"sessionType": "MatchedRefund",
+				"matchedRefund": map[string]any{"paymentIntentId": str(m, "intent_id"), "amount": amount}}
+		}
+		return relayEnv{Body: map[string]any{"terminalId": term, "details": det}}, ""
+	case opIntentGet, opIntentCancel, opSessionGet, opSessionCancel, opReversal:
 		if needID() {
 			return relayEnv{}, "invalid_request"
 		}
@@ -186,25 +239,30 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 // dojoFail maps a non-2xx Dojo answer: refused (nothing done) or lost. The
 // answer's title and detail are never read: they can quote ids.
 func dojoFail(op string, status int) []byte {
+	create := op == opSessionCreate || op == opMatchedCard || op == opUnlinkedCard
 	switch {
 	case status == 401:
 		return errBody("unauthorized")
+	case (op == opCapture || op == opReversal || op == opRaiseHold) && status >= 400 && status < 500 && status != 408 && status != 429:
+		return errBody("refused") // the caller reads the intent: it says what is true
 	case status == 403 && op == opRefund:
 		return errBody("refund_denied")
 	case status == 403:
 		return errBody("unauthorized")
-	case status == 404 && op == opSessionCreate:
+	case status == 404 && create:
 		return errBody("terminal_offline") // terminal unavailable: nothing created
 	case status == 404 && op == opRefund:
 		return errBody("not_refundable")
 	case status == 404:
 		return errBody("not_found")
-	case status == 409 && op == opSessionCreate:
+	case status == 409 && create:
 		return errBody("terminal_busy")
 	case status == 422 && op == opSessionCancel:
 		return errBody("cancel_too_late") // the card is already in: not an error
 	case status == 400 && op == opRefund:
 		return errBody("not_refundable")
+	case status == 409 && op == opRefund:
+		return errBody("offline") // not documented for refunds: unknown
 	case (status == 400 || status == 422 || status == 429) && op != opRefund:
 		return errBody("provider_unavailable") // refused: nothing created
 	}
@@ -215,9 +273,6 @@ func dojoFail(op string, status int) []byte {
 func fromRelay(op string, status int, body json.RawMessage) []byte {
 	if status < 200 || status > 299 {
 		return dojoFail(op, status)
-	}
-	if op == opTerminalsList {
-		return terminalsAnswer(body)
 	}
 	var m map[string]any
 	if json.Unmarshal(body, &m) != nil || m == nil {
@@ -233,9 +288,16 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 		out["tip_minor"], _ = amountOf(m, "tipsAmount")
 		out["total_minor"], _ = amountOf(m, "totalAmount")
 		out["refunded_minor"] = num(m, "refundedAmount")
-		if pd, ok := m["paymentDetails"].(map[string]any); ok {
-			out["auth_code"] = truncate(str(pd, "authCode"), 16)
+		out["expires_at"] = str(m, "autoExpireAt")
+		out["card"] = cardOf(m)
+		caps := []map[string]any{}
+		if l, _ := m["captures"].([]any); len(l) > 0 {
+			for _, x := range l {
+				cm, _ := x.(map[string]any)
+				caps = append(caps, map[string]any{"amount": num(cm, "amount"), "status": str(cm, "status")})
+			}
 		}
+		out["captures"] = caps
 		sessions := []map[string]any{}
 		hist, _ := m["terminalSessionHistory"].([]any)
 		for _, h := range hist {
@@ -246,8 +308,15 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 			}
 		}
 		out["sessions"] = sessions
-	case opSessionCreate, opSessionGet, opSessionCancel:
+	case opSessionCreate, opSessionGet, opSessionCancel, opSignature, opMatchedCard, opUnlinkedCard:
 		out["id"], out["status"] = str(m, "id"), str(m, "status")
+		if t := slipOf(m); t != "" {
+			out["receipt"] = t
+		}
+	case opCapture:
+		out["id"] = str(m, "captureId")
+	case opReversal:
+		out["id"] = str(m, "reversalId")
 	case opRefund:
 		out["id"] = str(m, "refundId")
 	}
@@ -263,7 +332,9 @@ func amountOf(m map[string]any, k string) (int64, string) {
 // terminalsAnswer keeps, per machine, only the registry id, a label and the
 // state. Never the TID (it is printed on the machine and is a merchant
 // identifier), the update time or anything else.
-func terminalsAnswer(body json.RawMessage) []byte {
+//
+// tid != "": only the machine with that TID; the TID itself stays here.
+func terminalsAnswer(body json.RawMessage, tid string) []byte {
 	var list []map[string]any
 	if json.Unmarshal(body, &list) != nil {
 		return []byte(`{}`)
@@ -271,7 +342,10 @@ func terminalsAnswer(body json.RawMessage) []byte {
 	rows := []map[string]any{}
 	for _, t := range list {
 		ref, ok := readerRef(str(t, "id"))
-		if !ok || len(rows) >= maxReaders {
+		if !ok || len(rows) >= maxMachines {
+			continue
+		}
+		if props, _ := t["properties"].(map[string]any); tid != "" && !strings.EqualFold(str(props, "tid"), tid) {
 			continue
 		}
 		rows = append(rows, map[string]any{"id": ref, "label": "Dojo card machine " + maskTerminal(str(t, "id")), "state": stateOf(str(t, "status"))})

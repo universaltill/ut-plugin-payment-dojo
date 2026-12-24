@@ -6,23 +6,25 @@ package main
 // (documented, required, unique per new refund). The reader an original leg was
 // paid on is context only. EVERY leg is checked against the intent (it must be
 // Captured, same currency, enough left after earlier refunds) before the first
-// refund is sent (ADR-0196).
+// refund is sent (ADR-0196). One record per refund (refundstore.go) is written
+// and read back before Dojo is asked.
 
 import (
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	maxLegs              = 16
-	maxRefundRecords     = 16
-	refundsKey           = "refunds" // ONE bounded key
 	declineUnknownOrig   = "unknown_original_payment"
 	declineTooManyLegs   = "too_many_original_payments"
 	declineBadRefundAmt  = "invalid_refund_amount"
 	declineRefundPart    = "refund_partial"
 	declineRefundDenied  = "refund_denied"
+	declineNotSent       = "refund_not_sent"
 	declineInvalidReader = "invalid_reader"
 )
 
@@ -87,156 +89,349 @@ func planLegs(p eventPayload) ([]refundLeg, string) {
 	return []refundLeg{{ref, p.Amount}}, ""
 }
 
-// ---- sent-refund records: one bounded key ----
-//
-// A refund whose reply was lost may already have happened at Dojo. The same
-// request (same key) replays it there, but the "enough left" check below would
-// then fail on money that already went. So a leg is recorded as sent before it
-// is posted, and a repeat of a recorded leg skips the check and re-posts the
-// same key.
+const (
+	refundGate = 29 * time.Second // the till stops a refund at 30 s
+	// callAlive: a plugin call lives 30 s at most. A record touched later than
+	// this may belong to a call that is running now.
+	callAlive = 90 * time.Second
+	// keyTrust: how long the same idempotency key is taken to mean "the same
+	// refund" when the money may already have moved. Dojo documents the key
+	// ("to recognize subsequent retries of the same request") but not for how
+	// long it is remembered [U].
+	keyTrust = time.Hour
+)
 
-type refundRecord struct {
-	Key string `json:"k"`
-	ID  string `json:"id,omitempty"`
+func refundKey(event, ref string, amount int64) string {
+	return idemKey("refund", event, ref, strconv.FormatInt(amount, 10))
 }
 
-func loadRefunds(kv kvStore) []refundRecord {
-	var l []refundRecord
-	_ = json.Unmarshal([]byte(kv.get(refundsKey)), &l)
-	return l
+type refunder struct {
+	b     brokerAPI
+	clk   clock
+	st    blobStore
+	start time.Time
+	rec   refundRecord
+	p     eventPayload
 }
 
-func putRefund(kv kvStore, r refundRecord) {
-	list := make([]refundRecord, 0, maxRefundRecords)
-	for _, o := range loadRefunds(kv) {
-		if o.Key != r.Key {
-			list = append(list, o)
+func (f *refunder) canCall() bool { return f.clk.now().Sub(f.start)+relayCallMax <= refundGate }
+func (f *refunder) save() error   { return saveRefund(f.st, f.clk, f.rec) }
+
+// refundMain runs one refund: "" = done, else the decline code. Only a code
+// that proves "no money moved" is a refusal; the rest is outcome_unknown, or
+// refund_partial when an earlier leg went through.
+func refundMain(b brokerAPI, clk clock, st blobStore, ev event) (ref, reason string) {
+	f := &refunder{b: b, clk: clk, st: st, start: clk.now(), p: ev.Payload}
+	if ev.ID == "" {
+		return "", declineNotSent // no record and no key could be tied to it
+	}
+	rec, found, err := loadRefund(st, ev.ID)
+	if err != nil {
+		logf("dojo: refund: %v", err)
+		return "", declineUnknown // it may have been sent: we cannot see it
+	}
+	legs, why := planLegs(ev.Payload)
+	owed := false // an earlier call of this refund may have moved money the till does not know of
+	for _, l := range rec.Legs {
+		owed = owed || l.State == legSent || l.State == legTaken || l.State == legDone || l.Heir && l.State == legPrepared
+	}
+	if owed && (why != "" || !samePlan(rec.Legs, legs)) {
+		return "", declineUnknown // a refusal of the repeat says nothing about the first call
+	}
+	if why != "" {
+		return "", why
+	}
+	if !found || !owed {
+		f.rec = refundRecord{ID: ev.ID}
+		for _, l := range legs {
+			f.rec.Legs = append(f.rec.Legs, legRecord{Ref: l.ref, Amount: l.amount, Key: refundKey(ev.ID, l.ref, l.amount)})
+		}
+	} else {
+		f.rec = rec
+	}
+	if !found {
+		prune(st, "rf-", clk.now(), refundKeep)
+	}
+	return f.run(owed)
+}
+
+func samePlan(have []legRecord, want []refundLeg) bool {
+	return slices.EqualFunc(have, want, func(h legRecord, w refundLeg) bool { return h.Ref == w.ref && h.Amount == w.amount })
+}
+
+func (f *refunder) run(owed bool) (string, string) {
+	fresh := func(l legRecord) bool {
+		return l.State == "" || l.State == legVoid || l.State == legPrepared && !l.Heir
+	}
+	// 1. Look at every leg before anything is sent (ADR-0196).
+	for i := range f.rec.Legs {
+		l := &f.rec.Legs[i]
+		if !fresh(*l) {
+			continue
+		}
+		if why := f.check(l); why != "" {
+			return "", f.refusal(why, owed)
 		}
 	}
-	list = append(list, r)
-	if len(list) > maxRefundRecords {
-		list = list[len(list)-maxRefundRecords:]
-	}
-	b, _ := json.Marshal(list)
-	if err := kv.put(refundsKey, b); err != nil {
-		logf("dojo: refund record refused: %v", err)
-	}
-}
-
-func findRefund(kv kvStore, key string) (refundRecord, bool) {
-	for _, r := range loadRefunds(kv) {
-		if r.Key == key {
-			return r, true
+	// 2. Write it down, read it back, and look again for another refund of
+	// the same payment that is running now.
+	for i := range f.rec.Legs {
+		if l := &f.rec.Legs[i]; fresh(*l) {
+			l.State, l.Last = legPrepared, f.clk.now().Unix()
 		}
 	}
-	return refundRecord{}, false
+	if f.save() != nil {
+		return "", f.refusal(declineNotSent, owed)
+	}
+	for i := range f.rec.Legs {
+		if f.rec.Legs[i].State != legPrepared {
+			continue
+		}
+		if why := f.settleOthers(i); why != "" {
+			f.voidPrepared()
+			return "", f.refusal(why, owed || f.rec.Legs[i].Heir)
+		}
+	}
+	// 3. Send.
+	last := ""
+	for i := range f.rec.Legs {
+		if f.rec.Legs[i].State != legDone {
+			if why := f.send(i); why != "" {
+				f.voidPrepared()
+				return "", f.refusal(why, owed)
+			}
+		}
+		last = f.rec.Legs[i].ID
+	}
+	// Dojo's go-live checklist: read the intent after a refund. It cannot
+	// change the answer: Dojo has confirmed the refund with an id.
+	for _, l := range f.rec.Legs {
+		if in, why := f.look(l.Ref); why == "" && in.Refunded < l.Base+l.Amount {
+			logf("dojo: the refund does not show on the payment yet (%s)", maskRef(l.Ref))
+		}
+	}
+	return truncate(last, maxRefLen), ""
 }
 
-// checkLeg reads the intent of a leg and says whether the refund can go. "" =
-// yes; else the decline.
-func checkLeg(b brokerAPI, l refundLeg, currency string) string {
-	raw, ok := call(b, opIntentGet, map[string]string{"id": l.ref})
+// refusal is what the till may hear when a leg did not go through.
+func (f *refunder) refusal(why string, owed bool) string {
+	for _, l := range f.rec.Legs {
+		if l.State == legDone {
+			return declineRefundPart
+		}
+	}
+	if owed {
+		return declineUnknown
+	}
+	return why
+}
+
+// voidPrepared closes the legs that were written down but never sent.
+func (f *refunder) voidPrepared() {
+	for i := range f.rec.Legs {
+		if l := &f.rec.Legs[i]; l.State == legPrepared && !l.Heir {
+			l.State = legVoid
+		}
+	}
+	_ = f.save() // not saved: a prepared leg is never taken for a sent one
+}
+
+// look reads the payment intent. why != "" when it cannot be read; nothing was sent.
+func (f *refunder) look(ref string) (in intentState, why string) {
+	if !f.canCall() {
+		return in, declineNotSent
+	}
+	raw, ok := call(f.b, opIntentGet, map[string]string{"id": ref})
 	if !ok {
-		return declineUnknown
+		return in, declineNotSent
 	}
-	if code := errCode(raw); code != "" {
-		switch code {
-		case "not_found", "not_refundable":
-			return declineRefundDenied // Dojo does not know this payment
-		}
-		return refundDecline(code)
+	switch code := errCode(raw); code {
+	case "":
+	case "not_found":
+		return in, declineRefundDenied // Dojo does not know this payment
+	default:
+		return in, notSentCode(code)
 	}
-	var in intentState
 	if json.Unmarshal(raw, &in) != nil || in.Status == "" {
-		return declineUnknown
+		return in, declineNotSent
+	}
+	return in, ""
+}
+
+// check says whether a leg can be refunded, and notes what Dojo shows as
+// refunded before it.
+func (f *refunder) check(l *legRecord) string {
+	in, why := f.look(l.Ref)
+	if why != "" {
+		return why
 	}
 	if in.Status != iCaptured {
-		return declineRefundDenied // Created, Canceled, Reversed or already fully Refunded
+		return declineRefundDenied // Created, Authorized, Reversed or already fully Refunded
 	}
-	if currency != "" && !strings.EqualFold(in.Currency, currency) {
+	if f.p.Currency != "" && !strings.EqualFold(in.Currency, f.p.Currency) {
 		return declineBadRefundAmt
 	}
-	total := in.Total
-	if total < in.Amount+in.Tip {
-		total = in.Amount + in.Tip
+	l.Base = in.Refunded
+	others, err := openOn(f.st, l.Ref, f.rec.ID)
+	if err != nil {
+		return declineNotSent
 	}
-	if l.amount > total-in.Refunded {
+	if l.Amount > in.taken()-in.Refunded {
+		for _, o := range others {
+			if o.State == legSent && o.Amount == l.Amount && in.Refunded > o.Base {
+				return "" // an open refund of this amount shows: settleOthers decides
+			}
+		}
 		return declineBadRefundAmt
 	}
 	return ""
 }
 
-// refundMain runs the plan. A refund failing after an earlier leg went through
-// is refund_partial; a retry with the same event id replays the done legs
-// (idempotencyKey is per event + leg + amount).
-func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
-	p := ev.Payload
-	legs, reason := planLegs(p)
-	if reason != "" {
-		return "", reason
-	}
-	key := func(l refundLeg) string {
-		return idemKey("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10))
-	}
-	// 1. validate every leg before any refund is sent.
-	for _, l := range legs {
-		if _, sent := findRefund(kv, key(l)); sent {
-			continue // an earlier try of this very refund: Dojo replays it by key
-		}
-		if r := checkLeg(b, l, p.Currency); r != "" {
-			return "", r
-		}
-	}
-	// 2. send.
-	done := 0
-	last := ""
-	for _, l := range legs {
-		k := key(l)
-		if rec, ok := findRefund(kv, k); ok && rec.ID != "" {
-			last = rec.ID
-			done++
-			continue
-		}
-		putRefund(kv, refundRecord{Key: k})
-		raw, ok := call(b, opRefund, map[string]any{
-			"idempotency_key": k, "transaction_ref": l.ref, "amount_minor": l.amount,
-		})
-		fail := ""
-		var r struct {
-			ID string `json:"id"`
-		}
-		switch code := errCode(raw); {
-		case !ok:
-			fail = declineUnknown // a lost reply: the refund may have happened
-		case code != "":
-			fail = refundDecline(code)
-		case json.Unmarshal(raw, &r) != nil || r.ID == "":
-			fail = declineUnknown // 2xx without a refundId: not proven
-		default:
-			last = r.ID
-			putRefund(kv, refundRecord{Key: k, ID: r.ID})
-		}
-		if fail != "" {
-			if done > 0 {
-				return "", declineRefundPart
+// taken is what the customer paid on the intent.
+func (in intentState) taken() int64 {
+	if len(in.Captures) > 0 { // a hold may be captured for less than it held
+		var sum int64
+		for _, c := range in.Captures {
+			if c.Status == "Successful" {
+				sum += c.Amount
 			}
-			return "", fail
 		}
-		done++
+		return sum
 	}
-	return truncate(last, maxRefLen), ""
+	return max(in.Total, in.Amount+in.Tip)
 }
 
+// settleOthers looks at open refunds of the same payment before leg i is sent:
+//
+//   - one that may be running now: this one is not sent;
+//   - one of the same amount whose answer was lost: a new refund for the same
+//     money, unless the till has booked everything Dojo shows. This leg takes
+//     over its idempotency key, so together they pay once;
+//   - one of another amount: only when Dojo shows exactly that money is it
+//     over. Otherwise this one is not sent, however long ago the other was.
+func (f *refunder) settleOthers(i int) string {
+	l := &f.rec.Legs[i]
+	others, err := openOn(f.st, l.Ref, f.rec.ID)
+	if err != nil {
+		return declineNotSent
+	}
+	booked := int64(-1)
+	for _, o := range f.p.OriginalPayments {
+		if o.TransactionRef == l.Ref && o.RefundedAmount != nil && !f.p.Reversal {
+			booked = *o.RefundedAmount
+		}
+	}
+	for _, o := range others {
+		if f.clk.now().Sub(time.Unix(o.Last, 0)) < callAlive {
+			return declineNotSent
+		}
+		if o.State == legPrepared && !o.Heir {
+			continue // that call was stopped before it sent anything
+		}
+		shown := l.Base > o.Base
+		switch {
+		case shown && booked == l.Base:
+			// Everything Dojo shows is booked: the old one is over, this is a real new one.
+		case o.Amount == l.Amount && !l.Heir:
+			l.Key, l.Base, l.At, l.Heir = o.Key, o.Base, o.At, true
+			if f.save() != nil {
+				l.Heir = false
+				return declineNotSent
+			}
+		case o.Amount != l.Amount && l.Base == o.Base+o.Amount:
+			// Exactly the old one shows: over.
+		default:
+			return declineNotSent
+		}
+		if closeLeg(f.st, f.clk, o) != nil {
+			return declineNotSent
+		}
+	}
+	return ""
+}
+
+// send posts leg i and records what is known. "" = refunded.
+func (f *refunder) send(i int) string {
+	l := &f.rec.Legs[i]
+	repeat := l.State == legSent || l.Heir // money may have moved with this key
+	if l.State == legTaken {
+		return declineUnknown // a later refund settled it: a person decides
+	}
+	if repeat {
+		in, why := f.look(l.Ref)
+		if why != "" || in.Refunded < l.Base {
+			return declineUnknown
+		}
+		if in.Refunded > l.Base && f.clk.now().Sub(time.Unix(l.At, 0)) > keyTrust {
+			// Money shows, and Dojo may have forgotten the key: a repeat could
+			// pay twice, and the money may be another refund's.
+			return declineUnknown
+		}
+	}
+	if !f.canCall() {
+		if repeat {
+			return declineUnknown
+		}
+		return declineNotSent
+	}
+	now := f.clk.now().Unix()
+	if l.State, l.Last = legSent, now; l.At == 0 {
+		l.At = now
+	}
+	if f.save() != nil {
+		if repeat {
+			return declineUnknown
+		}
+		l.State = legPrepared // the file may still say so, or say sent: both are safe
+		return declineNotSent
+	}
+	raw, ok := call(f.b, opRefund, map[string]any{"idempotency_key": l.Key, "transaction_ref": l.Ref, "amount_minor": l.Amount})
+	var r struct {
+		ID string `json:"id"`
+	}
+	why := ""
+	switch code := errCode(raw); {
+	case !ok:
+		why = declineUnknown // a lost reply: the refund may have happened
+	case code != "":
+		why = refundDecline(code)
+	case json.Unmarshal(raw, &r) != nil || r.ID == "":
+		why = declineUnknown // 2xx without a refundId: not proven
+	}
+	if why == "" {
+		l.State, l.ID = legDone, r.ID
+		_ = f.save() // not saved: the repeat sends the same key and hears the same refund
+		return ""
+	}
+	if why == declineUnknown || repeat {
+		return declineUnknown
+	}
+	l.State = legVoid // proven: this first try moved nothing
+	_ = f.save()
+	return why
+}
+
+// refundDecline maps the answer to a refund that was sent for the first time.
 func refundDecline(code string) string {
 	switch code {
-	case "refund_denied", "card_required", "not_refundable", "foreign_payment", "no_dispatch", "not_found":
+	case "refund_denied", "card_required", "not_refundable", "foreign_payment", "no_dispatch":
 		return declineRefundDenied
 	case "invalid_amount":
 		return declineBadRefundAmt // core's or the cloud's ceiling: nothing was sent
 	case "unauthorized", "unauthenticated":
 		return declineAuthFailed
-	case "device_role_forbidden", "not_onboarded", "not_configured", "disabled", "mode_mismatch", "provider_unavailable":
+	case "device_role_forbidden", "not_onboarded", "not_configured", "disabled", "mode_mismatch":
 		return code
+	case "provider_unavailable", "insecure_endpoint", "request_too_large", "invalid_request":
+		return declineNotSent // core or the cloud refused it before Dojo saw it
 	}
 	return declineUnknown // offline/failed/5xx: never claim "failed" without proof
+}
+
+// notSentCode maps a failed look before the refund: nothing was sent.
+func notSentCode(code string) string {
+	if why := refundDecline(code); why != declineUnknown {
+		return why
+	}
+	return declineNotSent
 }
