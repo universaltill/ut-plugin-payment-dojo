@@ -352,3 +352,14 @@ func TestMoneyOfAFoundRefundDoesNotStopLaterOnes(t *testing.T) {
 		t.Fatalf("got %q, %d", reason, r.refunded(pi))
 	}
 }
+
+// One payment listed twice: both parts would carry the same key, and Dojo
+// would pay only one of them.
+func TestOnePaymentListedTwiceIsRefusedBeforeAnythingIsSent(t *testing.T) {
+	r := newRig(t)
+	pi := r.sell("s1", 600)
+	p := split(pi, pi, 200, 200)
+	if _, reason := r.refund("rf", p); reason != declineUnknownOrig || r.refunded(pi) != 0 {
+		t.Fatalf("got %q, %d", reason, r.refunded(pi))
+	}
+}

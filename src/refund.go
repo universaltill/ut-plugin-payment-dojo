@@ -62,6 +62,9 @@ func planLegs(p eventPayload) ([]refundLeg, string) {
 			if ra <= 0 || ra > l.Amount+l.TipAmount {
 				return nil, declineBadRefundAmt
 			}
+			if slices.ContainsFunc(plan, func(have refundLeg) bool { return have.ref == l.TransactionRef }) {
+				return nil, declineUnknownOrig // both parts would carry one key: Dojo would pay only one
+			}
 			sum += ra
 			plan = append(plan, refundLeg{l.TransactionRef, ra})
 		}
