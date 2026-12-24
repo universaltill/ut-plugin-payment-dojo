@@ -10,7 +10,10 @@
 - **Refunds** (#8576). One record per refund. A repeat looks first; no refusal of a repeat frees the refund; the same amount again after a lost answer is paid once; split refunds that stop halfway say
   `refund_partial` and the repeat sends only the rest. Only codes on the contract's fixed list are sent (ut-docs PR 8775).
 - **Off by default** (`dojo_capabilities_preview`): typed TID (#8574), slip text and signature question (#8578), tip screen (#8579), holds with capture and release (#8577).
-- **No way in at all**: refund on the machine (matched, unlinked) and raising a hold. The till has no seam, the manifest has no relay op.
+- **No way in at all**: refund on the machine (matched) and raising a hold. The till has no seam, the manifest has no relay op.
+- **Not built, on purpose**: Dojo's `UnlinkedRefund` (any amount to any card). `POST /terminal-sessions` carries `sessionType` `Sale` and the payment intent, nothing else.
+- `binding_mismatch` from the cloud's refund check is `refund_not_sent` on a first try and stays unknown on a repeat.
+- **`not_charged: true`** on a decline when Dojo's intent is open, has no capture, and every session on it was declined or cancelled. One more read per declined sale. Left out for a second intent of the same sale, a refused signature, and when the intent cannot be read.
 - **Merging cannot publish.** Before, a merge with a new version tagged itself and uploaded an unapproved release. `RELEASE_HOLD` now stops tag, GitHub release and upload. Approval was already
   off (`AUTO_APPROVE=false`, read with `gh variable list`).
 - `docs/capability-matrix.md`, `docs/webhooks-design.md` (#8580, design only).
@@ -27,7 +30,8 @@
 7. **Wait of 285 seconds**: how long a Dojo session itself waits is not documented. It cancels 45 seconds before the end.
 8. **Card details**: scheme, last four digits, entry mode, verification and auth code are read now, for the receipt. The masked number, name and expiry are dropped in the translation layer. No TID in a log or record.
 9. **Manifest**: new permission `blob:own`, entry `hold`, six hooks, three relay ops. The changed connect block waits for review in the cloud. ut-cloud needs the same ops in its seed (branch `feat/8546-dojo-relay-ops`, not pushed).
-10. **universal-till #3124 must be merged first**: until then the till refuses every Dojo refund.
+10. **An intent we asked Dojo to cancel, whose cancel answer was lost, after a sale of unknown outcome**: Dojo then answers 404 and the sale stays unknown until a manager closes it. Safe, but a dead end for that sale.
+11. **universal-till #3124 must be merged first**: until then the till refuses every Dojo refund.
 
 ## Tests
 
@@ -44,8 +48,14 @@ drop: refunded without a record
 300 once, got 600
 got "refund_denied", 1000                       (a full refund with a lost answer)
 {amount:300 booked:0 want:refund_not_sent}: got ""
+got "", 200                                     (one payment listed twice: 400 asked, 200 paid, told as refunded)
+a machine asks for 500 on a sale of 400 (1 sessions)
+(binding_mismatch) got "invalid_refund_amount"
+broker.go can build a refund to any card
 FAIL [publish.sh refuses before it uploads]
 ```
+
+The last money fault (500 on a sale of 400) was in this branch until the mutation run pointed at it: the basket changed after an unknown answer, and the cancel of the old intent was not confirmed.
 
 The tests of the new hooks (cancel, status, signature, receipt, tips, TID, holds, refunds on the machine) were written **after** the code; the mutations below stand in for the red run.
 

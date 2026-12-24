@@ -116,6 +116,9 @@ type outcome struct {
 	expires  string // when Dojo gives the hold back (RFC 3339)
 	// proved: the refusal is about the payment itself: Dojo said how it ended.
 	proved bool
+	// notCharged: Dojo shows that no try of this sale took money (contract:
+	// not_charged). It frees a sale that the till has locked.
+	notCharged bool
 }
 
 func refused(reason string) outcome { return outcome{reason: reason} }
@@ -134,6 +137,8 @@ func brokerDecline(code string) string {
 		return declineAuthFailed
 	case "mode_mismatch":
 		return "reader_mode_mismatch"
+	case "binding_mismatch":
+		return declineInvalidAmt
 	case "not_onboarded", "not_configured", "disabled", "provider_unavailable",
 		"invalid_amount", "currency_mismatch", "currency_unsupported",
 		"device_role_forbidden", "device_role_unrecorded", "insecure_endpoint",
@@ -366,6 +371,9 @@ func (c *charger) run() outcome {
 	if !o.approved && c.owed && !o.proved {
 		o.reason = declineUnknown
 	}
+	if !o.approved && o.proved {
+		o.notCharged = c.nothingTaken()
+	}
 	if o.approved || o.reason != declineUnknown {
 		if c.a.Event != "" {
 			c.a.Done, c.a.Paid = true, o.approved
@@ -375,6 +383,29 @@ func (c *charger) run() outcome {
 	}
 	_ = c.st.del(noteName(c.req.Event)) // over: from now on payment.dojo.status asks Dojo
 	return o
+}
+
+// nothingTaken: Dojo shows that no try of this sale took money. All tries are
+// on one intent (Seq 0; an earlier one would be out of sight), it is still open
+// with no capture, and every session on it, ours among them, was declined or
+// cancelled. Anything less, or no time to look: false, and the till only hears
+// the decline.
+func (c *charger) nothingTaken() bool {
+	if c.a.Seq != 0 || c.a.Intent == "" || c.a.Session == "" {
+		return false
+	}
+	in, _ := c.intent(c.a.Intent)
+	if in == nil || in.Status != iCreated || len(in.Captures) > 0 {
+		return false
+	}
+	ours := false
+	for _, s := range in.Sessions {
+		if s.Status != sDeclined && s.Status != sCanceled {
+			return false
+		}
+		ours = ours || s.ID == c.a.Session
+	}
+	return ours
 }
 
 func (c *charger) flow(found bool) outcome {

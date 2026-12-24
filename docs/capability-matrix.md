@@ -11,12 +11,13 @@ State of 24 December 2026, plugin 0.2.0 (epic ut-docs#8546). Sources: Dojo's Ope
 | Sale on the machine | payment intent + terminal session `Sale` (PAC) | yes | yes | fake | partner ids, sandbox test |
 | Cancel | `PUT /terminal-sessions/{id}/cancel`, only before the card is presented (PAC, terminals) | yes, `payment.dojo.cancel` | yes | fake | |
 | Longer wait | session `expireAt` moves; length not documented | yes, 285 s declared | yes | fake | till with `authorize_wait_seconds`; otherwise 30 s as before |
+| Proof that nothing was charged (`not_charged`) | read the intent: open, no capture, every session declined or cancelled (PAC go-live list) | yes, on a decline of the only intent of the sale | yes | fake | core with ut-docs PR 8775 |
 | What happened to a payment | read session, then intent (PAC go-live list) | yes, `payment.dojo.status` | yes | fake | universal-till #3136 |
 | Result cannot be confirmed (`Expired`) | "check the machine" (PAC go-live list) | `outcome_unknown`, never charged again | yes | fake | |
 | Refund, full and part | `POST /payment-intents/{id}/refunds`, `idempotencyKey` required | yes | yes | fake | **universal-till #3124**: until then the till refuses every Dojo refund (`foreign_payment`) |
 | Refund of a split payment | one call per payment | yes | yes | fake | same |
 | Refund to the card, matched | session `MatchedRefund` (PAC, refunds) | logic only, no way to reach it | no | fake | till seam `.refund_card`; relay op `session_refund_matched` |
-| Refund without a payment | session `UnlinkedRefund`: any amount to any card | logic only, no way to reach it | no | fake | **owner decision**, a manager's approval in core, the same seam, relay op `session_refund_unlinked` with an amount limit |
+| Refund without a payment | session `UnlinkedRefund`: any amount to any card | **not built, on purpose**: a refund always names the original payment | no | a test keeps it out of the code | an owner decision would come first |
 | Machine list, state | `GET /terminals` (PAC, terminals) | yes | yes | fake | |
 | Machine by TID | TID in the list ("8-digit identifier printed on receipts"); no lookup by TID documented | yes: type the TID as the reader | preview | fake | |
 | Machine messages (`notificationEvents`) | 11 kinds (API, TerminalSessionNotificationType) | only "on the machine", "not on the machine", "cancelling" | yes | fake | the till knows three words |
@@ -43,19 +44,27 @@ State of 24 December 2026, plugin 0.2.0 (epic ut-docs#8546). Sources: Dojo's Ope
 5. **ut-cloud relay binding**: no check for the amount of a capture (its body holds no currency), and no tip pointer for Dojo.
 6. **Contract**: `.refund_card`, `.increment` ("later work"), more words for the waiting panel.
 
+7. **ut-cloud refund check** (`refundrules.json`, branch of ut-docs#8548): the Dojo rule takes the paid amount from `/amount/value`. Dojo keeps a tip beside it (`totalAmount` = with the tip), so a tip taken on the machine could not be refunded.
+   For a hold captured in part, `amount` is the held total, more than was taken; the plugin itself stops at what was captured.
+
+## What the plugin sends to `POST /terminal-sessions`
+
+Exactly `terminalId`, `details.sessionType` = `"Sale"` and `details.sale.paymentIntentId`. Holds, tips, receipts, signature and cancel need no other session type and no other field: a hold is `captureMode` `"Manual"` with
+`autoExpireAction` and `autoExpireIn`, and tips are `config.payment.tipsAllowed`, all on `POST /payment-intents`. So the cloud can pin `sessionType` to `Sale`.
+A matched refund on the machine, if the till ever gets the seam, needs its own relay op and never this one.
+
 Relay ops to add with seam 6 (nobody may add them before):
 
 ```json
 "intent_amount":           {"method": "POST", "path": "/payment-intents/{param:id}/amount", "body_max": 256},
-"session_refund_matched":  {"method": "POST", "path": "/terminal-sessions", "body_max": 1024},
-"session_refund_unlinked": {"method": "POST", "path": "/terminal-sessions", "body_max": 1024}
+"session_refund_matched":  {"method": "POST", "path": "/terminal-sessions", "body_max": 1024}
 ```
 
 ## Questions for Dojo (for the mail of ut-docs#8581)
 
 1. How long is an `idempotencyKey` remembered for a refund? Is it honoured on `POST /payment-intents`, captures, reversal and terminal sessions?
 2. When a session says `Captured`, does the intent say `Captured` at the same moment? When does `refundedAmount` change after a refund?
-3. Is there a list or a search of refunds, and of terminal sessions? How do we find a session when the answer to `POST /terminal-sessions` was lost, above all for `UnlinkedRefund`?
+3. Is there a list or a search of refunds, and of terminal sessions? How do we find a session when the answer to `POST /terminal-sessions` was lost?
 4. `Expired`: can the customer still be charged after it? When is it final, and what does the intent say then?
 5. Sale in `captureMode: Auto`: can a session stay `Authorized`, and for how long?
 6. How long does a session wait for the customer? Can we set it?
@@ -69,4 +78,4 @@ Relay ops to add with seam 6 (nobody may add them before):
 14. Is the order of `terminalSessionHistory` fixed?
 15. Is there an API for settlements, payouts and disputes?
 16. Webhooks: one secret per subscription? Does a repeated event carry the same `id`? Can card data other than a masked number arrive?
-17. Please send: `software-house-id`, `reseller-id`, a sandbox key and virtual machines for SIP0, DIP0, TIP0 and SIS0. What are the steps to go live, and must we certify matched and unlinked refunds when we use only the refund by payment?
+17. Please send: `software-house-id`, `reseller-id`, a sandbox key and virtual machines for SIP0, DIP0, TIP0 and SIS0. What are the steps to go live, and must we certify matched and unlinked refunds on the machine when we use only the refund by payment?

@@ -241,10 +241,14 @@ func say(b []byte) {
 	os.Exit(0)
 }
 
-func decline(amount int64, currency, reason string) {
-	logOutcome(refused(reason), amount, currency)
-	answer(map[string]any{"provider": "dojo", "amount": amount, "currency": currency,
-		"outcome": "declined", "decline_code": reason}, 2)
+func decline(amount int64, currency string, o outcome) {
+	logOutcome(o, amount, currency)
+	f := map[string]any{"provider": "dojo", "amount": amount, "currency": currency,
+		"outcome": "declined", "decline_code": o.reason}
+	if o.notCharged {
+		f["not_charged"] = true // contract: only beside a decline that Dojo has confirmed
+	}
+	answer(f, 2)
 }
 
 func main() {
@@ -278,7 +282,7 @@ func main() {
 	case strings.HasSuffix(ev.Type, ".refund"):
 		ref, reason := refundMain(b, clk, st, ev)
 		if reason != "" {
-			decline(p.Amount, p.Currency, reason)
+			decline(p.Amount, p.Currency, refused(reason))
 		}
 		approve(p.Amount, p.Currency, outcome{approved: true, ref: ref})
 	case strings.HasSuffix(ev.Type, ".authorize"):
@@ -287,8 +291,8 @@ func main() {
 		if out := c.run(); out.approved {
 			approve(p.Amount, p.Currency, out)
 		} else {
-			decline(p.Amount, p.Currency, out.reason)
+			decline(p.Amount, p.Currency, out)
 		}
 	}
-	decline(p.Amount, p.Currency, "unsupported_event")
+	decline(p.Amount, p.Currency, refused("unsupported_event"))
 }

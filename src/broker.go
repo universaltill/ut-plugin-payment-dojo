@@ -52,9 +52,8 @@ const (
 
 	// No till seam yet (ut-docs#8576, #8577): these ops are NOT in the
 	// manifest, so the cloud refuses them. docs/capability-matrix.md.
-	opRaiseHold    = "intent_amount"
-	opMatchedCard  = "session_refund_matched"
-	opUnlinkedCard = "session_refund_unlinked"
+	opRaiseHold   = "intent_amount"
+	opMatchedCard = "session_refund_matched"
 
 	provider   = "dojo"
 	apiVersion = "2026-02-27" // the API version this plugin was written against (the cloud sends the header)
@@ -128,8 +127,6 @@ func relayCode(code string) string {
 		return "offline" // the request may have reached Dojo
 	case "token_unavailable", "rate_limited", "invalid_request":
 		return "provider_unavailable" // refused before anything was sent
-	case "binding_mismatch":
-		return "invalid_amount"
 	case "not_connected", "needs_reconnect", "not_supported", "op_not_allowed", "mode_unknown", "not_enrolled":
 		return "not_configured"
 	}
@@ -193,21 +190,17 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 		}
 		return relayEnv{Params: map[string]string{"id": id},
 			Body: map[string]any{"amount": moneyBody(num(m, "amount_minor"), str(m, "currency"))}}, ""
-	case opMatchedCard, opUnlinkedCard:
+	case opMatchedCard:
 		term, ok := dojoTerminal(str(m, "terminal_id"))
 		if !ok {
 			return relayEnv{}, "invalid_reader"
 		}
-		amount := moneyBody(num(m, "amount_minor"), str(m, "currency"))
-		det := map[string]any{"sessionType": "UnlinkedRefund", "unlinkedRefund": map[string]any{"amount": amount}}
-		if op == opMatchedCard {
-			if !idRe.MatchString(str(m, "intent_id")) {
-				return relayEnv{}, "invalid_request"
-			}
-			det = map[string]any{"sessionType": "MatchedRefund",
-				"matchedRefund": map[string]any{"paymentIntentId": str(m, "intent_id"), "amount": amount}}
+		if !idRe.MatchString(str(m, "intent_id")) {
+			return relayEnv{}, "invalid_request"
 		}
-		return relayEnv{Body: map[string]any{"terminalId": term, "details": det}}, ""
+		return relayEnv{Body: map[string]any{"terminalId": term, "details": map[string]any{"sessionType": "MatchedRefund",
+			"matchedRefund": map[string]any{"paymentIntentId": str(m, "intent_id"),
+				"amount": moneyBody(num(m, "amount_minor"), str(m, "currency"))}}}}, ""
 	case opIntentGet, opIntentCancel, opSessionGet, opSessionCancel, opReversal:
 		if needID() {
 			return relayEnv{}, "invalid_request"
@@ -239,7 +232,7 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 // dojoFail maps a non-2xx Dojo answer: refused (nothing done) or lost. The
 // answer's title and detail are never read: they can quote ids.
 func dojoFail(op string, status int) []byte {
-	create := op == opSessionCreate || op == opMatchedCard || op == opUnlinkedCard
+	create := op == opSessionCreate || op == opMatchedCard
 	switch {
 	case status == 401:
 		return errBody("unauthorized")
@@ -308,7 +301,7 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 			}
 		}
 		out["sessions"] = sessions
-	case opSessionCreate, opSessionGet, opSessionCancel, opSignature, opMatchedCard, opUnlinkedCard:
+	case opSessionCreate, opSessionGet, opSessionCancel, opSignature, opMatchedCard:
 		out["id"], out["status"] = str(m, "id"), str(m, "status")
 		if t := slipOf(m); t != "" {
 			out["receipt"] = t

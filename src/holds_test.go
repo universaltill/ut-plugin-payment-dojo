@@ -218,47 +218,50 @@ func TestRaiseAHoldToANewTotal(t *testing.T) {
 
 // ---- refunds on the machine (not reachable on a till) ----
 
-func (r *rig) cardRefund(id string, unlinked, approved bool, ref string, amount int64) (string, string) {
-	return cardRefund(r.b, r.clk, r.st, r.opts, unlinked, approved, event{ID: id, Payload: eventPayload{Amount: amount, Currency: "GBP", ReaderID: refOK, TransactionRef: ref}})
+func (r *rig) cardRefund(id, ref string, amount int64) (string, string) {
+	return cardRefund(r.b, r.clk, r.st, r.opts, event{ID: id, Payload: eventPayload{Amount: amount, Currency: "GBP", ReaderID: refOK, TransactionRef: ref}})
 }
 
 func TestCardRefundsAreShutEverywhere(t *testing.T) {
 	r := newRig(t)
-	if _, why := r.cardRefund("c1", true, true, "", 500); why != "disabled" {
+	pi := r.sell("s1", 1000)
+	if _, why := r.cardRefund("c1", pi, 500); why != "disabled" {
 		t.Errorf("preview off: %q", why)
 	}
 	r.opts = allOn
-	if _, why := r.cardRefund("c1", true, false, "", 500); why != "not_permitted" {
-		t.Errorf("no manager: %q", why)
-	}
-	if ref, why := r.cardRefund("c2", true, true, "", 500); why == "" || ref != "" || r.f.cardRefunds != 0 {
+	if ref, why := r.cardRefund("c2", pi, 500); why == "" || ref != "" || r.f.cardRefunds != 0 {
 		t.Errorf("the manifest has no such op: %q %q", ref, why)
+	}
+	if _, why := r.cardRefund("c3", "", 500); why != declineUnknownOrig {
+		t.Errorf("without the original payment: %q", why)
 	}
 }
 
-func TestUnlinkedRefundIsSentOnceAndALostCreateStaysUnknown(t *testing.T) {
+func TestCardRefundIsSentOnceAndALostCreateStaysUnknown(t *testing.T) {
 	r := newRig(t)
+	pi := r.sell("s1", 2000)
+	n := len(r.f.order)
 	r.opts = allOn
 	r.b.allowUndeclared()
 	for range 2 {
-		if _, why := r.cardRefund("c1", true, true, "", 500); why != "" {
+		if _, why := r.cardRefund("c1", pi, 500); why != "" {
 			t.Fatalf("got %q", why)
 		}
 	}
 	if r.f.cardRefunds != 500 {
 		t.Fatalf("paid back %d", r.f.cardRefunds)
 	}
-	r.b.lose, r.b.loseN = opUnlinkedCard, 1
+	r.b.lose, r.b.loseN = opMatchedCard, 1
 	for range 3 {
-		if _, why := r.cardRefund("c2", true, true, "", 500); why != declineUnknown {
+		if _, why := r.cardRefund("c2", pi, 500); why != declineUnknown {
 			t.Fatalf("got %q", why)
 		}
 	}
-	if len(r.f.order) != 2 {
+	if len(r.f.order) != n+2 {
 		t.Fatalf("a second session: %v", r.f.order)
 	}
 	r.breakStorage("drop")
-	if _, why := r.cardRefund("c3", true, true, "", 500); why != declineNotSent || len(r.f.order) != 2 {
+	if _, why := r.cardRefund("c3", pi, 500); why != declineNotSent || len(r.f.order) != n+2 {
 		t.Fatalf("without a record: %q", why)
 	}
 }
@@ -270,7 +273,7 @@ func TestMatchedRefundEndsAndItsChecks(t *testing.T) {
 		r.opts = allOn
 		r.b.allowUndeclared()
 		r.f.nextScript = []string{"Initiated", "Initiated", script}
-		if _, why := r.cardRefund("c1", false, false, pi, 400); why != want {
+		if _, why := r.cardRefund("c1", pi, 400); why != want {
 			t.Errorf("%s: want %q, got %q", script, want, why)
 		}
 	}
@@ -278,12 +281,12 @@ func TestMatchedRefundEndsAndItsChecks(t *testing.T) {
 	pi := r.sell("s1", 1000)
 	r.opts = allOn
 	r.b.allowUndeclared()
-	if _, why := r.cardRefund("c1", false, false, pi, 1001); why != declineBadRefundAmt {
+	if _, why := r.cardRefund("c1", pi, 1001); why != declineBadRefundAmt {
 		t.Errorf("too much: %q", why)
 	}
 	r.b.drop = map[string]int{"refund": 1}
 	_, _ = r.refund("rf", one(pi, 300, 1000))
-	if _, why := r.cardRefund("c2", false, false, pi, 300); why != declineNotSent {
+	if _, why := r.cardRefund("c2", pi, 300); why != declineNotSent {
 		t.Errorf("an open refund on the same payment: %q", why)
 	}
 }

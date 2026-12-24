@@ -1,19 +1,19 @@
 package main
 
-// A refund on the card machine (ut-docs#8576): Dojo's session types
-// MatchedRefund (to the card, against the original payment) and UnlinkedRefund
-// (any amount to any card). Dojo advises the ordinary refund (refund.go) where
-// the original payment is known, and this plugin always uses it.
+// A refund on the card machine (ut-docs#8576): Dojo's session type
+// MatchedRefund, to the card, against the ORIGINAL payment. Dojo advises the
+// ordinary refund (refund.go) where the original payment is known, and this
+// plugin always uses it.
 //
 // NOT REACHABLE on a till: the payment contract lists ".refund_card" as later
-// work, the manifest declares neither the hook nor the two relay ops, and the
-// cloud refuses an op that is not declared. An unlinked refund needs an owner
-// decision and a manager's approval in core first: it can send any amount to
-// anybody. Proven against the fake only.
+// work, the manifest declares neither the hook nor the relay op, and the cloud
+// refuses an op that is not declared. Proven against the fake only.
 //
-// There is no idempotency key for a session and no list of sessions, so the
-// answer of a create that was lost can never be looked up for an unlinked
-// refund: it stays unknown. A matched one shows on the original payment.
+// Dojo's UnlinkedRefund (any amount to any card) is not built, on purpose: a
+// refund always names the original payment.
+//
+// There is no idempotency key for a session and no list of sessions: a create
+// whose answer was lost stays unknown.
 
 import (
 	"slices"
@@ -24,7 +24,7 @@ type cardRefundRecord struct {
 	ID      string `json:"id"`
 	Session string `json:"t,omitempty"`
 	Amount  int64  `json:"a"`
-	Ref     string `json:"r,omitempty"` // matched: the original payment intent
+	Ref     string `json:"r"` // the original payment intent
 	Sent    bool   `json:"n"`
 	Told    string `json:"o,omitempty"` // the end the till heard: "" | approved | a decline code
 	At      int64  `json:"at"`
@@ -32,7 +32,7 @@ type cardRefundRecord struct {
 }
 
 // cardRefund answers like refundMain: the reference (session id), or why not.
-func cardRefund(b brokerAPI, clk clock, st blobStore, opts options, unlinked, managerApproved bool, ev event) (ref, reason string) {
+func cardRefund(b brokerAPI, clk clock, st blobStore, opts options, ev event) (ref, reason string) {
 	p := ev.Payload
 	name := "cr-" + nameHash(ev.ID)
 	var rec cardRefundRecord
@@ -73,8 +73,6 @@ func cardRefund(b brokerAPI, clk clock, st blobStore, opts options, unlinked, ma
 	switch {
 	case !opts.cardRefunds:
 		return "", "disabled"
-	case unlinked && !managerApproved:
-		return "", "not_permitted"
 	case ev.ID == "":
 		return "", declineNotSent
 	case p.Amount <= 0:
@@ -89,29 +87,24 @@ func cardRefund(b brokerAPI, clk clock, st blobStore, opts options, unlinked, ma
 		}
 		return "", why
 	}
-	op := opUnlinkedCard
-	body := map[string]any{"terminal_id": reader, "amount_minor": p.Amount, "currency": p.Currency}
-	rec = cardRefundRecord{ID: ev.ID, Amount: p.Amount, Sent: true}
-	if !unlinked {
-		if !idRe.MatchString(p.TransactionRef) {
-			return "", declineUnknownOrig
-		}
-		// The same checks and the same open refunds as an ordinary refund.
-		f := &refunder{b: b, clk: clk, st: st, start: c.start, rec: refundRecord{ID: ev.ID}, p: p}
-		if why := f.check(&legRecord{Ref: p.TransactionRef, Amount: p.Amount}); why != "" {
-			return "", why
-		}
-		others, err := othersOn(st, p.TransactionRef, ev.ID)
-		if err != nil || slices.ContainsFunc(others, otherLeg.open) {
-			return "", declineNotSent
-		}
-		op, rec.Ref = opMatchedCard, p.TransactionRef
-		body["intent_id"] = p.TransactionRef
+	body := map[string]any{"terminal_id": reader, "amount_minor": p.Amount, "currency": p.Currency, "intent_id": p.TransactionRef}
+	rec = cardRefundRecord{ID: ev.ID, Amount: p.Amount, Ref: p.TransactionRef, Sent: true}
+	if !idRe.MatchString(p.TransactionRef) {
+		return "", declineUnknownOrig
+	}
+	// The same checks and the same open refunds as an ordinary refund.
+	f := &refunder{b: b, clk: clk, st: st, start: c.start, rec: refundRecord{ID: ev.ID}, p: p}
+	if why := f.check(&legRecord{Ref: p.TransactionRef, Amount: p.Amount}); why != "" {
+		return "", why
+	}
+	others, err := othersOn(st, p.TransactionRef, ev.ID)
+	if err != nil || slices.ContainsFunc(others, otherLeg.open) {
+		return "", declineNotSent
 	}
 	if !c.canCall() || save() != nil {
 		return "", declineNotSent
 	}
-	raw, ok := call(b, op, body)
+	raw, ok := call(b, opMatchedCard, body)
 	code := errCode(raw)
 	var s sessionState
 	switch {

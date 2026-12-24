@@ -139,7 +139,7 @@ type fSession struct {
 	Status           string
 	Presented        bool
 	Refund           int64  // a refund session: what goes back
-	Matched          string // ... on this payment ("" = unlinked)
+	Matched          string // ... on this payment
 }
 
 type fakeDojo struct {
@@ -337,8 +337,8 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 		term, _ := body["terminalId"].(string)
 		det, _ := body["details"].(map[string]any)
 		sale, _ := det["sale"].(map[string]any)
-		if kind, _ := det["sessionType"].(string); kind == "MatchedRefund" || kind == "UnlinkedRefund" {
-			f.refundSession(w, term, kind, det)
+		if kind, _ := det["sessionType"].(string); kind == "MatchedRefund" {
+			f.refundSession(w, term, det)
 			return
 		}
 		pid, _ := sale["paymentIntentId"].(string)
@@ -471,17 +471,17 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 
 // refundSession: a refund on the card machine. The end of its script "Captured"
 // is Dojo's word for a refund that went through.
-func (f *fakeDojo) refundSession(w http.ResponseWriter, term, kind string, det map[string]any) {
+func (f *fakeDojo) refundSession(w http.ResponseWriter, term string, det map[string]any) {
 	sc, known := scripts[term]
 	if f.nextScript != nil {
 		sc, f.nextScript = f.nextScript, nil
 	}
-	m, _ := det[map[string]string{"MatchedRefund": "matchedRefund", "UnlinkedRefund": "unlinkedRefund"}[kind]].(map[string]any)
+	m, _ := det["matchedRefund"].(map[string]any)
 	am, _ := m["amount"].(map[string]any)
 	v, _ := am["value"].(float64)
 	pid, _ := m["paymentIntentId"].(string)
 	in := f.intents[pid]
-	if !known || v < 1 || kind == "MatchedRefund" && (in == nil || int64(v) > in.Amount+in.Tips-in.Refunded) {
+	if !known || v < 1 || in == nil || int64(v) > in.Amount+in.Tips-in.Refunded {
 		problem(w, 400, "bad refund session")
 		return
 	}
@@ -593,7 +593,6 @@ var (
 func (b *fakeBroker) allowUndeclared() {
 	b.m.Connect.Relay[opRaiseHold] = relayOpSpec{Method: "POST", Path: "/payment-intents/{param:id}/amount", BodyMax: 256}
 	b.m.Connect.Relay[opMatchedCard] = relayOpSpec{Method: "POST", Path: "/terminal-sessions", BodyMax: 1024}
-	b.m.Connect.Relay[opUnlinkedCard] = relayOpSpec{Method: "POST", Path: "/terminal-sessions", BodyMax: 1024}
 }
 
 func (b *fakeBroker) refuse(code string) ([]byte, int32) {

@@ -199,6 +199,14 @@ func TestTheRealModuleAnswersEveryHook(t *testing.T) {
 		t.Errorf("hold, preview off: %d %v", exit, a)
 	}
 
+	h.f.nextScript = []string{"Initiated", "Declined"}
+	if exit, a := h.send("e2", "authorize", pay); exit != 2 || a["decline_code"] != declineCardDeclined || a["not_charged"] != true {
+		t.Errorf("declined card: %d %v", exit, a)
+	}
+	if _, a := h.send("e3", "authorize", map[string]any{"amount": 500, "currency": "GBP"}); a["not_charged"] != nil {
+		t.Errorf("no reader: %v", a)
+	}
+
 	h.b.bindRefund(500, ref)
 	back := map[string]any{"amount": 200, "currency": "GBP", "original_payments": []any{map[string]any{"transaction_ref": ref, "amount": 500}}}
 	for range 2 {

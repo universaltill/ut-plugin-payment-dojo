@@ -446,7 +446,7 @@ func refundDecline(code string) string {
 		return declineAuthFailed
 	case "device_role_forbidden", "not_onboarded", "not_configured", "disabled", "mode_mismatch":
 		return code
-	case "provider_unavailable", "insecure_endpoint", "request_too_large", "invalid_request":
+	case "binding_mismatch", "provider_unavailable", "insecure_endpoint", "request_too_large", "invalid_request":
 		return declineNotSent // core or the cloud refused it before Dojo saw it
 	}
 	return declineUnknown // offline/failed/5xx: never claim "failed" without proof

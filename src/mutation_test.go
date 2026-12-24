@@ -4,6 +4,9 @@ package main
 // here fails when one check on a money path is taken out.
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -273,15 +276,110 @@ func TestACaptureAboveWhatTheTillHeldIsRefused(t *testing.T) {
 
 func TestACardRefundRepeatedWithAnotherAmountIsUnknown(t *testing.T) {
 	r := newRig(t)
+	pi := r.sell("s1", 1000)
 	r.opts = allOn
 	r.b.allowUndeclared()
 	r.f.nextScript = []string{"Expired"}
-	if _, why := r.cardRefund("c1", true, true, "", 500); why != declineUnknown {
+	if _, why := r.cardRefund("c1", pi, 500); why != declineUnknown {
 		t.Fatalf("setup: %q", why)
 	}
-	s := r.f.sessions[r.f.order[0]]
+	s := r.f.sessions[r.f.order[1]]
 	s.Script, s.I = []string{"Captured"}, 0
-	if _, why := r.cardRefund("c1", true, true, "", 400); why != declineUnknown {
+	if _, why := r.cardRefund("c1", pi, 400); why != declineUnknown {
 		t.Fatalf("500 went back, not 400: %q", why)
+	}
+}
+
+// ---- what the cloud answers and what the till may believe (ut-docs PR 8775) ----
+
+// binding_mismatch: the cloud's own refund check, before Dojo is asked.
+func TestTheCloudsRefundCheckMeansNotSent(t *testing.T) {
+	r := newRig(t)
+	pi := r.sell("s1", 1000)
+	r.b.bindRefund(100, pi)
+	if _, reason := refundMain(r.b, r.clk, r.st, refundEv("rf-1", one(pi, 300, 1000))); reason != declineNotSent || r.refundPosts() != 0 {
+		t.Fatalf("got %q", reason)
+	}
+	// On a repeat it says nothing about the first call.
+	r, pi = lost(t, true)
+	r.b.bindRefund(100, pi)
+	if _, reason := refundMain(r.b, r.clk, r.st, refundEv("rf-1", one(pi, 300, 1000, 0))); reason != declineUnknown {
+		t.Fatalf("repeat: %q", reason)
+	}
+}
+
+// The only kind of terminal session this plugin can start is a sale on a
+// payment intent. A refund always names the original payment.
+func TestTheOnlySessionThatChargesOrPaysNamesAPayment(t *testing.T) {
+	src, err := filepath.Glob("*.go")
+	if err != nil || len(src) == 0 {
+		t.Fatal(err)
+	}
+	for _, f := range src {
+		b, _ := os.ReadFile(f)
+		if !strings.HasSuffix(f, "_test.go") && strings.Contains(strings.ToLower(string(b)), `"unlinkedrefund"`) {
+			t.Errorf("%s can build a refund to any card", f)
+		}
+	}
+	env, bad := toRelay(opSessionCreate, map[string]any{"terminal_id": refOK, "intent_id": "pi_1", "sessionType": "x", "amount_minor": 5.0})
+	got, _ := json.Marshal(env.Body)
+	if want := `{"details":{"sale":{"paymentIntentId":"pi_1"},"sessionType":"Sale"},"terminalId":"` + termOK + `"}`; bad != "" || string(got) != want {
+		t.Errorf("got %s", got)
+	}
+}
+
+// not_charged only when Dojo itself shows that no try of this sale took money.
+func TestNotChargedNeedsDojosWordOnEveryTry(t *testing.T) {
+	r := newRig(t)
+	for i, script := range []string{"Declined", "Canceled"} { // two tries on one intent
+		r.f.nextScript = []string{"Initiated", script}
+		if o := r.pay("a", refOK, 500, "GBP"); o.approved || !o.notCharged {
+			t.Errorf("try %d: %+v", i, o)
+		}
+	}
+	for name, change := range map[string]func(*rig){
+		"the intent cannot be read": func(r *rig) { r.b.drop = map[string]int{opIntentGet: 9} },
+		"the intent holds money":    func(r *rig) { onDecline(r, func(in *fIntent) { in.Status = "Captured" }) },
+		"a capture is listed":       func(r *rig) { onDecline(r, func(in *fIntent) { in.Captures = []fCapture{{500, "Successful"}} }) },
+		"a session we do not know": func(r *rig) {
+			onDecline(r, func(in *fIntent) {
+				r.f.sessions["ts_x"] = &fSession{ID: "ts_x", Status: "Initiated"}
+				in.Sessions = append(in.Sessions, "ts_x")
+			})
+		},
+		"our session is not on it": func(r *rig) { onDecline(r, func(in *fIntent) { in.Sessions = nil }) },
+	} {
+		r := newRig(t)
+		r.f.nextScript = []string{"Initiated", "Declined"}
+		change(r)
+		if o := r.pay("a", refOK, 500, "GBP"); o.approved || o.notCharged {
+			t.Errorf("%s: %+v", name, o)
+		}
+	}
+	// An earlier intent of the same sale is out of sight.
+	r = newRig(t)
+	_ = r.pay("a", refDec, 500, "GBP")
+	if o := r.pay("a", refDec, 400, "GBP"); o.reason != declineCardDeclined || o.notCharged {
+		t.Errorf("second intent: %+v", o)
+	}
+	// Unknown, busy and refusals before anything was sent never say it.
+	for _, m := range []string{refExp, refBusy, refOff, ""} {
+		if o := newRig(t).pay("a", m, 500, "GBP"); o.notCharged {
+			t.Errorf("%s: %+v", m, o)
+		}
+	}
+}
+
+// onDecline changes the intent once the declined session has been read.
+func onDecline(r *rig, f func(*fIntent)) {
+	r.b.after = func(op string) {
+		if op != opSessionGet {
+			return
+		}
+		for _, s := range r.f.sessions {
+			if s.Status == "Declined" {
+				f(r.f.intents[s.Intent])
+			}
+		}
 	}
 }
