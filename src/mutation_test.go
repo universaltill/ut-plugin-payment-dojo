@@ -383,3 +383,38 @@ func onDecline(r *rig, f func(*fIntent)) {
 		}
 	}
 }
+
+// Another capture shows on the hold (Dojo's portal), not the one whose answer was lost.
+func TestSomebodyElsesCaptureIsNotOurs(t *testing.T) {
+	for name, other := range map[string][]fCapture{
+		"another amount": {{200, "Successful"}},
+		"not finished":   {{1000, "Successful"}, {500, "Created"}},
+	} {
+		r, ref := heldRig(t)
+		r.b.drop = map[string]int{opCapture: 1}
+		ev := holdEv("capture:h1:1", ref, 1000, 5000)
+		_ = r.capture(t, ev)
+		in := r.f.intents[ref]
+		in.Status, in.Captures = "Captured", other
+		if m := r.capture(t, ev); m["error"] != declineUnknown {
+			t.Errorf("%s: %v", name, m)
+		}
+	}
+}
+
+// Dojo still says Authorized but lists a capture: neither a second capture nor a release.
+func TestAHoldWithACaptureOnItIsLeftAlone(t *testing.T) {
+	for _, c := range []fCapture{{200, "Successful"}, {200, "Created"}} {
+		r, ref := heldRig(t)
+		r.f.intents[ref].Captures = []fCapture{c}
+		if m := r.capture(t, holdEv("capture:h1:1", ref, 1000, 5000)); m["error"] != declineUnknown {
+			t.Errorf("%s, capture: %v", c.Status, m)
+		}
+		if m := r.release(t, holdEv("release:h1:1", ref, 0, 5000)); m["error"] != declineUnknown {
+			t.Errorf("%s, release: %v", c.Status, m)
+		}
+		if in := r.f.intents[ref]; in.Status != "Authorized" || len(in.Captures) != 1 {
+			t.Errorf("%s: touched: %+v", c.Status, in)
+		}
+	}
+}

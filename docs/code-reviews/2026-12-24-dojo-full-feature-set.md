@@ -61,6 +61,7 @@ The last money fault (500 on a sale of 400) was in this branch until the mutatio
 
 The tests of the new hooks (cancel, status, signature, receipt, tips, TID, holds, refunds on the machine) were written **after** the code; the mutations below stand in for the red run.
 
-MUTATIONS
+**Mutations:** 81 checks on the money paths taken out one at a time, each killed only by a named failing test, with an unchanged copy as the control. 80 are killed. One survives and changes nothing: `if !o.approved && o.proved` before `nothingTaken()`, which asks Dojo for the whole proof itself.
+The first run said "73 of 73 killed" and was worthless: a missing `go.sum` in the copy made every run fail. The second, real run left about 20 survivors; `mutation_test.go` holds the tests that followed, and one of them found the wrong-amount fault above.
 
 **Not run:** Dojo's sandbox, a real machine, a real till with this plugin, core with the new hooks (they are not merged), the marketplace scan.
