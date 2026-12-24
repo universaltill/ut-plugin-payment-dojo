@@ -13,16 +13,17 @@ import (
 var t0 = time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 
 type rig struct {
-	f   *fakeDojo
-	b   *fakeBroker
-	clk *fakeClock
-	kv  *memKV
-	log []string
+	f    *fakeDojo
+	b    *fakeBroker
+	clk  *fakeClock
+	st   *memBlobs
+	opts options
+	log  []string
 }
 
 func newRig(t *testing.T) *rig {
 	f := newFake(t)
-	r := &rig{f: f, b: newBroker(f, loadManifest(t)), clk: &fakeClock{t: t0}, kv: newKV()}
+	r := &rig{f: f, b: newBroker(f, loadManifest(t)), clk: &fakeClock{t: t0}, st: &memBlobs{m: map[string][]byte{}}}
 	r.b.bindRefund(1<<40, "*")
 	old := logHook
 	logHook = func(m string) { r.log = append(r.log, m) }
@@ -30,9 +31,15 @@ func newRig(t *testing.T) *rig {
 	return r
 }
 
+func (r *rig) breakStorage(mode string) { r.st.mode = mode }
+func (r *rig) fixStorage()              { r.st.mode = "" }
+
+// lastKeyOf is the idempotency key of refund id's leg on pi.
+func (r *rig) lastKeyOf(id, pi string, amount int64) string { return refundKey(id, pi, amount) }
+
 func (r *rig) pay(event, reader string, amount int64, cur string) outcome {
 	r.b.bindAuthorize(amount, strings.ToUpper(cur))
-	c := &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(),
+	c := &charger{b: r.b, clk: r.clk, st: r.st, opts: r.opts, start: r.clk.now(),
 		req: request{Event: event, Reader: reader, Amount: amount, Currency: cur}}
 	return c.run()
 }
@@ -129,7 +136,7 @@ func TestNoCardPresentedCancelsAtTheDeadlineAsReaderTimeout(t *testing.T) {
 	if o.approved || o.reason != declineTimeout {
 		t.Fatalf("want reader_timeout after a cancel that Dojo accepted, got %+v", o)
 	}
-	if got := r.clk.now().Sub(t0); got > hardDeadline+2*time.Second {
+	if got := r.clk.now().Sub(t0); got > planFor(0).hard+2*time.Second {
 		t.Fatalf("must stop by the hard deadline, ran %v", got)
 	}
 }
@@ -220,7 +227,7 @@ func TestRefusalsMakeNoCharge(t *testing.T) {
 
 func TestBindingMismatchAndBadKeyAreRefusalsNothingCharged(t *testing.T) {
 	r := newRig(t)
-	c := &charger{b: r.b, clk: r.clk, kv: r.kv, start: t0, req: request{Event: "e", Reader: refOK, Amount: 500, Currency: "GBP"}}
+	c := &charger{b: r.b, clk: r.clk, st: r.st, opts: r.opts, start: t0, req: request{Event: "e", Reader: refOK, Amount: 500, Currency: "GBP"}}
 	r.b.bindAuthorize(400, "GBP") // core is charging another amount
 	if o := c.run(); o.approved || o.reason != declineInvalidAmt || len(r.f.reqs) != 0 {
 		t.Fatalf("a binding mismatch is refused before Dojo, got %+v %v", o, r.f.reqs)
@@ -252,21 +259,29 @@ func TestSecondTapAfterApprovalSettlesTheSameSale(t *testing.T) {
 	}
 }
 
-func TestStorageRefusalIsNotFatalAndAttemptsStayInOneKey(t *testing.T) {
+// Finished records are cleaned up, an unresolved one never is.
+func TestOldFinishedRecordsAreCleanedUpAndOpenOnesStay(t *testing.T) {
 	r := newRig(t)
-	r.kv.refuse = true
-	if o := r.pay("e", refOK, 100, "GBP"); !o.approved {
-		t.Fatalf("a refused record must not stop the sale, got %+v", o)
+	if o := r.pay("open", refExp, 500, "GBP"); o.reason != declineUnknown {
+		t.Fatalf("setup: %+v", o)
 	}
-	r2 := newRig(t)
-	for i := 0; i < 30; i++ {
-		r2.pay("evt-"+string(rune('a'+i%26))+string(rune('a'+i/26)), refOK, 100, "GBP")
+	for i := range 900 {
+		r.clk.t = r.clk.t.Add(time.Hour)
+		ev := fmt.Sprintf("evt-%d", i)
+		prune(r.st, "at-", r.clk.now(), attemptKeep)
+		_ = saveAttempt(r.st, r.clk, attempt{Event: ev, Done: true})
 	}
-	if len(r2.kv.m) != 1 {
-		t.Fatalf("one bounded key, got %d", len(r2.kv.m))
+	n := 0
+	for name := range r.st.m {
+		if strings.HasPrefix(name, "at-") {
+			n++
+		}
 	}
-	if n := len(loadAttempts(r2.kv)); n > maxAttempts {
-		t.Fatalf("attempts bounded to %d, got %d", maxAttempts, n)
+	if n > pruneAbove+pruneReads {
+		t.Errorf("%d records kept", n)
+	}
+	if _, found, _ := loadAttempt(r.st, "open"); !found {
+		t.Error("the unresolved sale lost its record")
 	}
 }
 
@@ -305,12 +320,12 @@ func TestNoRelayCallIsStartedWithoutTimeForAWholeCall(t *testing.T) {
 	r := newRig(t)
 	sb := &slowBroker{inner: r.b, clk: r.clk, d: 9 * time.Second}
 	r.b.bindAuthorize(500, "GBP")
-	c := &charger{b: sb, clk: r.clk, kv: r.kv, start: t0, req: request{Event: "e", Reader: refOK, Amount: 500, Currency: "GBP"}}
+	c := &charger{b: sb, clk: r.clk, st: r.st, opts: r.opts, start: t0, req: request{Event: "e", Reader: refOK, Amount: 500, Currency: "GBP"}}
 	o := c.run()
 	if o.approved || o.reason != declineUnknown {
 		t.Fatalf("out of time is unknown, got %+v", o)
 	}
-	if over := r.clk.now().Sub(t0); over > gateLimit {
+	if over := r.clk.now().Sub(t0); over > planFor(0).gate {
 		t.Fatalf("a call ran past the till's gate: %v", over)
 	}
 }
@@ -335,11 +350,11 @@ func TestRefundSingleLegAndReplayIsIdempotent(t *testing.T) {
 	r.b.bindRefund(1000, pi)
 	ev := refundEv("rf-1", eventPayload{Amount: 400, Currency: "GBP", TransactionRef: pi,
 		OriginalPayments: []origPayment{{TransactionRef: pi, Amount: 1000}}})
-	ref, reason := refundMain(r.b, r.clk, r.kv, ev)
+	ref, reason := refundMain(r.b, r.clk, r.st, ev)
 	if reason != "" || ref == "" {
 		t.Fatalf("refund: %q %q", ref, reason)
 	}
-	if ref2, reason := refundMain(r.b, r.clk, r.kv, ev); reason != "" || ref2 != ref {
+	if ref2, reason := refundMain(r.b, r.clk, r.st, ev); reason != "" || ref2 != ref {
 		t.Fatalf("replay of the same event must give the same refund: %q %q", ref2, reason)
 	}
 	if in := r.f.intents[pi]; in.Refunded != 400 {
@@ -354,7 +369,7 @@ func TestRefundOverAmountDeclinesBeforeAnyCall(t *testing.T) {
 	r.b.bindRefund(5000, pi)
 	ev := refundEv("rf", eventPayload{Amount: 1001, Currency: "GBP",
 		OriginalPayments: []origPayment{{TransactionRef: pi, Amount: 1000}}})
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason != declineBadRefundAmt {
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineBadRefundAmt {
 		t.Fatalf("want invalid_refund_amount, got %q", reason)
 	}
 	if len(r.f.reqs) != before {
@@ -370,17 +385,17 @@ func TestRefundChecksWhatIsLeftOnTheIntentBeforeSending(t *testing.T) {
 		return refundEv(id, eventPayload{Amount: amt, Currency: "GBP",
 			OriginalPayments: []origPayment{{TransactionRef: pi, Amount: 1000}}})
 	}
-	if _, reason := refundMain(r.b, r.clk, r.kv, mk("a", 700)); reason != "" {
+	if _, reason := refundMain(r.b, r.clk, r.st, mk("a", 700)); reason != "" {
 		t.Fatal(reason)
 	}
 	posts := r.count("POST /payment-intents/")
-	if _, reason := refundMain(r.b, r.clk, r.kv, mk("b", 400)); reason != declineBadRefundAmt {
+	if _, reason := refundMain(r.b, r.clk, r.st, mk("b", 400)); reason != declineBadRefundAmt {
 		t.Fatalf("only 300 is left: want invalid_refund_amount, got %q", reason)
 	}
 	if r.count("POST /payment-intents/") != posts {
 		t.Fatal("the over-refund must never be sent")
 	}
-	if _, reason := refundMain(r.b, r.clk, r.kv, mk("c", 300)); reason != "" {
+	if _, reason := refundMain(r.b, r.clk, r.st, mk("c", 300)); reason != "" {
 		t.Fatalf("the rest can be refunded: %q", reason)
 	}
 }
@@ -393,7 +408,7 @@ func TestRefundEveryLegValidatedBeforeTheFirstRefundIsSent(t *testing.T) {
 	a, b := int64(500), int64(450) // the second leg is more than it paid
 	ev := refundEv("rf", eventPayload{Amount: 950, Currency: "GBP", OriginalPayments: []origPayment{
 		{TransactionRef: p1, Amount: 600, RefundAmount: &a}, {TransactionRef: p2, Amount: 400, RefundAmount: &b}}})
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason != declineBadRefundAmt {
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineBadRefundAmt {
 		t.Fatalf("want invalid_refund_amount, got %q", reason)
 	}
 	if r.count("POST /payment-intents/") != 0 {
@@ -402,7 +417,7 @@ func TestRefundEveryLegValidatedBeforeTheFirstRefundIsSent(t *testing.T) {
 	b = 400
 	ev = refundEv("rf2", eventPayload{Amount: 900, Currency: "GBP", OriginalPayments: []origPayment{
 		{TransactionRef: p1, Amount: 600, RefundAmount: &a}, {TransactionRef: p2, Amount: 400, RefundAmount: &b}}})
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason != "" {
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != "" {
 		t.Fatal(reason)
 	}
 	if r.f.intents[p1].Refunded != 500 || r.f.intents[p2].Refunded != 400 {
@@ -417,13 +432,13 @@ func TestRefundNeverGuessesTheOriginalAndForeignIsRefused(t *testing.T) {
 	r.b.bindRefund(1000, "*")
 	ev := refundEv("rf", eventPayload{Amount: 100, Currency: "GBP", OriginalPayments: []origPayment{
 		{TransactionRef: p1, Amount: 600}, {TransactionRef: p2, Amount: 400}}})
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason != declineUnknownOrig {
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineUnknownOrig {
 		t.Fatalf("several legs and no split: never pick one, got %q", reason)
 	}
 	r.b.bindRefund(1000, p2) // core: this dispatch is for another payment
 	ev = refundEv("rf2", eventPayload{Amount: 100, Currency: "GBP", TransactionRef: p1,
 		OriginalPayments: []origPayment{{TransactionRef: p1, Amount: 600}}})
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason == "" {
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason == "" {
 		t.Fatal("a refund of a payment that is not the tender's own must be refused")
 	}
 	if r.f.intents[p1].Refunded != 0 {
@@ -436,7 +451,7 @@ func TestRefundUnknownIntentAndLostReply(t *testing.T) {
 	r.b.bindRefund(1000, "*")
 	ev := refundEv("rf", eventPayload{Amount: 100, Currency: "GBP", TransactionRef: "pi_sandbox_nope",
 		OriginalPayments: []origPayment{{TransactionRef: "pi_sandbox_nope", Amount: 500}}})
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason != declineRefundDenied {
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineRefundDenied {
 		t.Fatalf("an intent Dojo does not know is not refundable, got %q", reason)
 	}
 	pi := r.sell("s1", 500)
@@ -444,11 +459,11 @@ func TestRefundUnknownIntentAndLostReply(t *testing.T) {
 	ev = refundEv("rf2", eventPayload{Amount: 200, Currency: "GBP", TransactionRef: pi,
 		OriginalPayments: []origPayment{{TransactionRef: pi, Amount: 500}}})
 	r.b.lose, r.b.loseN = "refund", 1
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason != declineUnknown {
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineUnknown {
 		t.Fatalf("a lost refund reply is unknown, got %q", reason)
 	}
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason != "" {
-		t.Fatalf("the repeat of the same event (same key) settles it: %q", reason)
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineUnknown {
+		t.Fatalf("the money shows: the repeat is not sent, a manager closes it: %q", reason)
 	}
 	if r.f.intents[pi].Refunded != 200 {
 		t.Fatalf("refunded exactly once, got %d", r.f.intents[pi].Refunded)
@@ -461,7 +476,7 @@ func TestRefundCurrencyMustMatchTheIntent(t *testing.T) {
 	r.b.bindRefund(500, pi)
 	ev := refundEv("rf", eventPayload{Amount: 100, Currency: "EUR", TransactionRef: pi,
 		OriginalPayments: []origPayment{{TransactionRef: pi, Amount: 500}}})
-	if _, reason := refundMain(r.b, r.clk, r.kv, ev); reason != declineBadRefundAmt {
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineBadRefundAmt {
 		t.Fatalf("got %q", reason)
 	}
 }
@@ -482,7 +497,7 @@ func TestRefundWordsAndRefusals(t *testing.T) {
 
 func (r *rig) readers(op string, refs ...string) map[string]any {
 	var out map[string]any
-	if err := json.Unmarshal(readersAnswer(r.b, eventPayload{Op: op, Readers: refs}), &out); err != nil {
+	if err := json.Unmarshal(readersAnswer(r.b, false, eventPayload{Op: op, Readers: refs}), &out); err != nil {
 		panic(err)
 	}
 	return out
@@ -508,8 +523,8 @@ func TestReadersStateFromDojosTerminalStatus(t *testing.T) {
 
 func TestReadersListKeepsOnlyIdAndLabelNeverTheTID(t *testing.T) {
 	r := newRig(t)
-	raw := string(readersAnswer(r.b, eventPayload{Op: "list"}))
-	if strings.Contains(raw, "99999999") || strings.Contains(raw, "tm_sandbox") {
+	raw := string(readersAnswer(r.b, false, eventPayload{Op: "list"}))
+	if strings.Contains(raw, "990000") || strings.Contains(raw, "tm_sandbox") {
 		t.Fatalf("no TID and no raw terminal id in the answer: %s", raw)
 	}
 	var out struct {
@@ -547,12 +562,12 @@ func TestReaderRefRoundTripAndRefusals(t *testing.T) {
 			t.Fatalf("round trip %s -> %s -> %s", id, ref, back)
 		}
 	}
-	for _, id := range []string{"", "x", "tm_", "tm_zz", "tm_65a7e8c0bee9b6390862337c/../x", "TM_65a7e8c0bee9b6390862337c"} {
+	for _, id := range []string{"", "x", "tm_", "tm_z-z", "tm_sandbox_", "tm_65a7e8c0bee9b6390862337c/../x", "TM_65a7e8c0bee9b6390862337c", "tm_" + strings.Repeat("a", 65)} {
 		if _, ok := readerRef(id); ok {
 			t.Errorf("%q must not be carried", id)
 		}
 	}
-	for _, ref := range []string{"", "tu_65a7", "dt_xyz", "ds_", "dt_65a7e8c0bee9b6390862337c0"} {
+	for _, ref := range []string{"", "tu_65a7", "dt_x-z", "ds_", "dt_" + strings.Repeat("a", 65)} {
 		if _, ok := dojoTerminal(ref); ok {
 			t.Errorf("%q is not a Dojo reader ref", ref)
 		}
@@ -585,7 +600,8 @@ func TestManifestDeclaresGBRelayCustodyAndOnlyTheOpsTheCodeUses(t *testing.T) {
 	if entry["custody"] != "relay" || rr["op"] != opRefund || rr["ref"] != "/params/id" {
 		t.Errorf("entry connect: %v", entry)
 	}
-	used := []string{opTerminalsList, opIntentCreate, opIntentGet, opIntentCancel, opSessionCreate, opSessionGet, opSessionCancel, opRefund}
+	used := []string{opTerminalsList, opIntentCreate, opIntentGet, opIntentCancel, opSessionCreate, opSessionGet, opSessionCancel, opRefund,
+		opSignature, opCapture, opReversal, opIntentCreateTips, opIntentCreateHold}
 	relay := conn["relay"].(map[string]any)
 	if len(relay) != len(used) {
 		t.Errorf("manifest lists %d ops, code uses %d (least privilege: list only what is used)", len(relay), len(used))
@@ -786,9 +802,6 @@ func TestUnresolvedSaleKeepsItsRecordAfterManyOtherSales(t *testing.T) {
 		if n := r.count("POST /terminal-sessions"); n != others+1 {
 			t.Fatalf("noIdemp=%v: no second session for the unresolved sale, got %d sessions", noIdemp, n)
 		}
-		if v := r.kv.m[attemptsKey]; len(v) > 60*1024 {
-			t.Fatalf("the record key must stay under the host's 64 KiB value cap, is %d B", len(v))
-		}
 	}
 }
 
@@ -844,4 +857,26 @@ func TestGBOnlyCurrencyLocaleAndScriptWording(t *testing.T) {
 			t.Errorf("scripts/%s still says %q", file, bad)
 		}
 	}
+}
+
+func loadSettings(t *testing.T) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile("../manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Settings []struct {
+			Key     string `json:"key"`
+			Default string `json:"default_value"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, s := range m.Settings {
+		out[s.Key] = s.Default
+	}
+	return out
 }

@@ -1,14 +1,14 @@
 {
   "id": "com.universaltill.payment-dojo",
   "name": "Dojo Card Terminal",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Take card payments on your Dojo card machine. The till sends the amount to your Dojo machine through the Universal Till cloud (Dojo Pay at Counter); the customer taps or inserts the card on the machine. No card data and no Dojo key reach the till. A payment that cannot be confirmed is shown as unknown and never declined by guess; a refund goes back to the original payment. Connect your Dojo account in my.universaltill.com: open Payments, choose Dojo and paste your Dojo API key, then pick the machine under Settings, Payments, Card readers on the till.",
   "author": "Universal Till",
   "website": "https://universaltill.com",
   "canonical_type": "payment",
   "runtime": "wasm",
   "device_arch": "any",
-  "min_pos_version": "0.43.0",
+  "min_pos_version": "0.45.1",
   "countries": [
     "GB"
   ],
@@ -20,6 +20,7 @@
     "events:receive",
     "net:payment_broker",
     "storage",
+    "blob:own",
     "ui:page",
     "ui:slot:payments.providers"
   ],
@@ -41,7 +42,9 @@
             "op": "refund",
             "ref": "/params/id"
           }
-        }
+        },
+        "authorize_wait_seconds": 285,
+        "hold": true
       }
     },
     {
@@ -72,6 +75,30 @@
       "action": "dojo.readers"
     },
     {
+      "event": "payment.dojo.cancel",
+      "action": "dojo.cancel"
+    },
+    {
+      "event": "payment.dojo.status",
+      "action": "dojo.status"
+    },
+    {
+      "event": "payment.dojo.prompt",
+      "action": "dojo.prompt"
+    },
+    {
+      "event": "payment.dojo.receipt",
+      "action": "dojo.receipt"
+    },
+    {
+      "event": "payment.dojo.capture",
+      "action": "dojo.capture"
+    },
+    {
+      "event": "payment.dojo.release",
+      "action": "dojo.release"
+    },
+    {
       "event": "ui.view.ask",
       "action": "setup.view"
     },
@@ -87,6 +114,43 @@
       "scope": "global",
       "label": "payment_dojo.credential_source.label",
       "help": "payment_dojo.credential_source.help"
+    },
+    {
+      "key": "dojo_tips_on_machine",
+      "default_value": "false",
+      "scope": "global",
+      "label": "payment_dojo.tips_on_machine.label",
+      "type": "choice",
+      "options": [
+        {
+          "value": "false",
+          "label": "payment_dojo.tips_on_machine.opt.no"
+        },
+        {
+          "value": "true",
+          "label": "payment_dojo.tips_on_machine.opt.yes"
+        }
+      ],
+      "help": "payment_dojo.tips_on_machine.help",
+      "show_when": {
+        "key": "dojo_capabilities_preview",
+        "in": [
+          "true"
+        ]
+      }
+    },
+    {
+      "key": "dojo_capabilities_preview",
+      "default_value": "false",
+      "scope": "global",
+      "label": "payment_dojo.capabilities_preview.label",
+      "help": "payment_dojo.capabilities_preview.help",
+      "show_when": {
+        "key": "credential_source",
+        "in": [
+          "never"
+        ]
+      }
     }
   ],
   "connect": {
@@ -159,7 +223,16 @@
         ],
         "binding": "authorize",
         "amount": "/amount/value",
-        "currency": "/amount/currencyCode"
+        "currency": "/amount/currencyCode",
+        "body_fields": [
+          "/amount/value",
+          "/amount/currencyCode",
+          "/reference",
+          "/captureMode"
+        ],
+        "body_const": {
+          "/captureMode": "Auto"
+        }
       },
       "intent_get": {
         "method": "GET",
@@ -184,7 +257,15 @@
         "roles": [
           "main",
           "additional"
-        ]
+        ],
+        "body_fields": [
+          "/terminalId",
+          "/details/sessionType",
+          "/details/sale/paymentIntentId"
+        ],
+        "body_const": {
+          "/details/sessionType": "Sale"
+        }
       },
       "session_get": {
         "method": "GET",
@@ -211,7 +292,89 @@
           "main"
         ],
         "binding": "refund",
-        "amount": "/amount"
+        "amount": "/amount",
+        "body_fields": [
+          "/amount",
+          "/refundReason"
+        ]
+      },
+      "session_signature": {
+        "method": "PUT",
+        "path": "/terminal-sessions/{param:id}/signature",
+        "body_max": 64,
+        "roles": [
+          "main",
+          "additional"
+        ],
+        "body_fields": [
+          "/accepted"
+        ]
+      },
+      "intent_capture": {
+        "method": "POST",
+        "path": "/payment-intents/{param:id}/captures",
+        "body_max": 256,
+        "roles": [
+          "main"
+        ],
+        "body_fields": [
+          "/amount"
+        ]
+      },
+      "intent_reversal": {
+        "method": "POST",
+        "path": "/payment-intents/{param:id}/reversal",
+        "roles": [
+          "main"
+        ]
+      },
+      "intent_create_tips": {
+        "method": "POST",
+        "path": "/payment-intents",
+        "body_max": 2048,
+        "idempotency_header": "idempotencyKey",
+        "roles": [
+          "main",
+          "additional"
+        ],
+        "binding": "authorize",
+        "amount": "/amount/value",
+        "currency": "/amount/currencyCode",
+        "body_fields": [
+          "/amount/value",
+          "/amount/currencyCode",
+          "/reference",
+          "/captureMode",
+          "/config/payment/tipsAllowed"
+        ],
+        "body_const": {
+          "/captureMode": "Auto"
+        }
+      },
+      "intent_create_hold": {
+        "method": "POST",
+        "path": "/payment-intents",
+        "body_max": 2048,
+        "idempotency_header": "idempotencyKey",
+        "roles": [
+          "main",
+          "additional"
+        ],
+        "binding": "authorize",
+        "amount": "/amount/value",
+        "currency": "/amount/currencyCode",
+        "body_fields": [
+          "/amount/value",
+          "/amount/currencyCode",
+          "/reference",
+          "/captureMode",
+          "/autoExpireAction",
+          "/autoExpireIn"
+        ],
+        "body_const": {
+          "/captureMode": "Manual",
+          "/autoExpireAction": "Release"
+        }
       }
     },
     "partner_headers": {

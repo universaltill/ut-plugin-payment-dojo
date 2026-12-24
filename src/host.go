@@ -59,6 +59,9 @@ type origPayment struct {
 	// RefundAmount is what core allocated to this leg (minor units); present
 	// only when the refund spans 2+ legs of the method (ut-docs#6603).
 	RefundAmount *int64 `json:"refund_amount,omitempty"`
+	// RefundedAmount is what the till has booked as refunded on this payment
+	// before this refund; nil when it cannot say (then nothing is compared).
+	RefundedAmount *int64 `json:"refunded_amount,omitempty"`
 	// ReaderID is the reader the leg was paid on (ut-docs#6566): context only,
 	// never used to route or validate a refund, which goes by TransactionRef.
 	ReaderID string `json:"reader_id,omitempty"`
@@ -77,7 +80,21 @@ type eventPayload struct {
 	Op                 string        `json:"op"`          // payment.dojo.readers: "list" | "state"
 	Readers            []string      `json:"readers"`     // payment.dojo.readers: refs to check
 	OriginalPayments   []origPayment `json:"original_payments"`
-	EventID            string        `json:"-"` // set from the event envelope
+
+	Wait       int    `json:"authorize_wait_seconds"`
+	Hold       bool   `json:"hold"`
+	Kind       string `json:"kind"`        // .status: authorize | capture | release
+	HeldAmount int64  `json:"held_amount"` // .capture, .release
+	PromptID   string `json:"prompt_id"`   // .prompt
+	Answer     string `json:"answer"`      // .prompt: accept | reject
+
+	ClosedRefunds []closedRefund `json:"closed_refunds"` // .refund: what a manager decided
+}
+
+// closedRefund is an unknown refund a manager closed (contract: closed_refunds).
+type closedRefund struct {
+	RefundID string `json:"refund_id"`
+	Decision string `json:"decision"` // refunded | not_refunded
 }
 
 type event struct {

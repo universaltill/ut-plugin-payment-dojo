@@ -21,11 +21,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -71,10 +73,63 @@ func (k *memKV) put(key string, v []byte) error {
 	return nil
 }
 
+// memBlobs is blob:own in memory.
+type memBlobs struct {
+	m    map[string][]byte
+	mode string // "" | refuse (a write fails) | drop (a write is acknowledged and lost) | read (reads fail)
+	// refusePut fails single writes: the store breaks at one point only.
+	refusePut func(name, data string) bool
+}
+
+func (b *memBlobs) get(n string) ([]byte, bool, error) {
+	if b.mode == "read" {
+		return nil, false, fmt.Errorf("read failed")
+	}
+	v, ok := b.m[n]
+	return v, ok, nil
+}
+
+func (b *memBlobs) put(n string, v []byte) error {
+	if !blobNameRe.MatchString(n) {
+		return fmt.Errorf("bad name %q", n)
+	}
+	if b.refusePut != nil && b.refusePut(n, string(v)) {
+		return fmt.Errorf("refused")
+	}
+	switch b.mode {
+	case "refuse":
+		return fmt.Errorf("refused")
+	case "drop":
+		return nil
+	}
+	b.m[n] = append([]byte{}, v...)
+	return nil
+}
+
+func (b *memBlobs) del(n string) error { delete(b.m, n); return nil }
+
+func (b *memBlobs) list() ([]string, error) {
+	if b.mode == "read" {
+		return nil, fmt.Errorf("list failed")
+	}
+	return slices.Sorted(maps.Keys(b.m)), nil
+}
+
+var blobNameRe = regexp.MustCompile(`^[a-z0-9._-]{1,128}$`)
+
 type fIntent struct {
 	ID, Status, Cur, Ref, Auth string
 	Amount, Tips, Refunded     int64
 	Sessions                   []string
+	Manual                     bool
+	Captures                   []fCapture
+	Config                     map[string]any
+	Expire                     string
+}
+
+type fCapture struct {
+	Amount int64
+	Status string
 }
 
 type fSession struct {
@@ -83,28 +138,39 @@ type fSession struct {
 	I                int
 	Status           string
 	Presented        bool
+	Refund           int64  // a refund session: what goes back
+	Matched          string // ... on this payment
 }
 
 type fakeDojo struct {
-	t        *testing.T
-	srv      *httptest.Server
-	mu       sync.Mutex
-	intents  map[string]*fIntent
-	sessions map[string]*fSession
-	order    []string // session ids, creation order
-	byKey    map[string]string
-	refunds  map[string]string
-	next     int
-	tip      int64
-	reqs     []string // "METHOD path" only, never a body or a header
-	noIdemp  bool     // the intent create ignores idempotencyKey (the docs name it only for refunds)
-	denyAll  int      // when set, every call answers this status (401: a bad key)
-	short    int64    // the captured amount is this much below the intent (a short capture)
-	termStat map[string]string
+	t           *testing.T
+	srv         *httptest.Server
+	mu          sync.Mutex
+	intents     map[string]*fIntent
+	sessions    map[string]*fSession
+	order       []string // session ids, creation order
+	byKey       map[string]string
+	refunds     map[string]string
+	next        int
+	sameTID     bool
+	cardRefunds int64 // paid back by refund sessions
+	tip         int64
+	reqs        []string // "METHOD path" only, never a body or a header
+	noIdemp     bool     // the intent create ignores idempotencyKey (the docs name it only for refunds)
+	denyAll     int      // when set, every call answers this status (401: a bad key)
+	short       int64    // the captured amount is this much below the intent (a short capture)
+	termStat    map[string]string
 	// nextScript, when set, is the script of the next session created (then cleared).
-	nextScript []string
+	nextScript   []string
+	slip         []any // the receipt lines of a captured session
+	captureCode  int   // when set, a capture is answered with it and nothing moves
+	reverseCode  int
+	refundStatus int // when set, every refund request is answered with it and nothing moves
 	// newestFirst lists terminalSessionHistory newest first: the order is not documented [U].
 	newestFirst bool
+	// hideLive leaves sessions that still run out of terminalSessionHistory:
+	// Dojo calls it "the past events of the terminal session".
+	hideLive bool
 }
 
 func newFake(t *testing.T) *fakeDojo {
@@ -125,6 +191,16 @@ var scripts = map[string][]string{
 	termHang: {"Initiated"},
 	termBusy: {"Initiated"},
 	termOff:  {"Initiated"},
+}
+
+// tidOf is a made-up 8-character TID, a different one per machine.
+func tidOf(term string) string { return "990000" + term[len(term)-2:] }
+
+func (f *fakeDojo) tid(term string) string {
+	if f.sameTID {
+		return tidOf(termOK)
+	}
+	return tidOf(term)
 }
 
 func (f *fakeDojo) id(prefix string) string {
@@ -150,6 +226,9 @@ func (f *fakeDojo) intentJSON(in *fIntent) map[string]any {
 	hist := []any{}
 	for _, sid := range in.Sessions {
 		s := f.sessions[sid]
+		if f.hideLive && (s.Status == "InitiateRequested" || s.Status == "Initiated" || s.Status == "SignatureVerificationRequired") {
+			continue
+		}
 		h := map[string]any{"terminalSession": map[string]any{"id": s.ID, "status": s.Status, "terminalId": s.Term}}
 		if f.newestFirst {
 			hist = append([]any{h}, hist...)
@@ -157,20 +236,33 @@ func (f *fakeDojo) intentJSON(in *fIntent) map[string]any {
 			hist = append(hist, h)
 		}
 	}
-	out := map[string]any{"id": in.ID, "status": in.Status, "captureMode": "Auto", "reference": in.Ref,
+	out := map[string]any{"id": in.ID, "status": in.Status, "captureMode": map[bool]string{true: "Manual", false: "Auto"}[in.Manual], "reference": in.Ref,
 		"amount": money(in.Amount, in.Cur), "tipsAmount": money(in.Tips, in.Cur),
-		"totalAmount": money(in.Amount+in.Tips, in.Cur), "refundedAmount": in.Refunded,
+		"totalAmount": money(in.Amount+in.Tips, in.Cur), "refundedAmount": in.Refunded, "captures": capturesJSON(in),
 		"terminalSessionHistory": hist}
-	if in.Status == "Captured" || in.Status == "Refunded" {
-		out["paymentDetails"] = map[string]any{"authCode": in.Auth, "card": map[string]any{"cardType": "VISA", "last4PAN": "4242"}}
+	if in.Status == "Captured" || in.Status == "Refunded" || in.Status == "Authorized" {
+		out["paymentDetails"] = map[string]any{"authCode": in.Auth, "card": map[string]any{"cardType": "VISA", "last4PAN": "4242",
+			"cardNumber": "4242 42** **** 4242", "cardName": "MADE UP", "expiryDate": "12/30", "entryMode": "Contactless", "verificationMethod": "None"}}
+	}
+	return out
+}
+
+func capturesJSON(in *fIntent) []any {
+	out := []any{}
+	for i, c := range in.Captures {
+		out = append(out, map[string]any{"id": fmt.Sprintf("cp_%d", i), "amount": c.Amount, "status": c.Status})
 	}
 	return out
 }
 
 func (f *fakeDojo) sessionJSON(s *fSession) map[string]any {
-	return map[string]any{"id": s.ID, "terminalId": s.Term, "status": s.Status,
+	out := map[string]any{"id": s.ID, "terminalId": s.Term, "status": s.Status,
 		"notificationEvents": []any{map[string]any{"notificationType": "PresentCard"}},
 		"statusEvents":       []any{}, "details": map[string]any{"sessionType": "Sale", "sale": map[string]any{"paymentIntentId": s.Intent}}}
+	if f.slip != nil && s.Status == "Captured" {
+		out["receipt"] = map[string]any{"lines": f.slip}
+	}
+	return out
 }
 
 func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
@@ -208,7 +300,7 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			rows = append(rows, map[string]any{"id": id, "status": f.termStat[id],
-				"properties": map[string]any{"tid": "99999999"}, "updatedAt": "2026-12-17T10:00:00Z"})
+				"properties": map[string]any{"tid": f.tid(id)}, "updatedAt": "2026-12-17T10:00:00Z"})
 		}
 		writeJSON(w, 200, rows)
 	case r.Method == "POST" && r.URL.Path == "/payment-intents":
@@ -221,11 +313,12 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 		v, _ := am["value"].(float64)
 		cur, _ := am["currencyCode"].(string)
 		ref, _ := body["reference"].(string)
-		if v <= 0 || (cur != "GBP" && cur != "EUR") || ref == "" || body["captureMode"] != "Auto" {
+		if v <= 0 || (cur != "GBP" && cur != "EUR") || ref == "" || (body["captureMode"] != "Auto" && !(body["captureMode"] == "Manual" && body["autoExpireAction"] == "Release" && body["autoExpireIn"] != nil)) {
 			problem(w, 400, "One or more validation errors occurred.")
 			return
 		}
-		in := &fIntent{ID: f.id("pi"), Status: "Created", Cur: cur, Ref: ref, Amount: int64(v)}
+		in := &fIntent{ID: f.id("pi"), Status: "Created", Cur: cur, Ref: ref, Amount: int64(v), Manual: body["captureMode"] == "Manual"}
+		in.Config, _ = body["config"].(map[string]any)
 		f.intents[in.ID] = in
 		if key != "" {
 			f.byKey[key] = in.ID
@@ -233,8 +326,8 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, f.intentJSON(in))
 	case len(parts) == 2 && parts[0] == "payment-intents" && r.Method == "GET":
 		in := f.intents[parts[1]]
-		if in == nil {
-			problem(w, 404, "not found")
+		if in == nil || in.Status == "Canceled" && r.URL.Query().Get("returnCanceled") != "true" {
+			problem(w, 404, "not found") // documented: a cancelled intent needs returnCanceled=true
 			return
 		}
 		writeJSON(w, 200, f.intentJSON(in))
@@ -250,6 +343,10 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 		term, _ := body["terminalId"].(string)
 		det, _ := body["details"].(map[string]any)
 		sale, _ := det["sale"].(map[string]any)
+		if kind, _ := det["sessionType"].(string); kind == "MatchedRefund" {
+			f.refundSession(w, term, det)
+			return
+		}
 		pid, _ := sale["paymentIntentId"].(string)
 		in := f.intents[pid]
 		sc, known := scripts[term]
@@ -293,6 +390,21 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			problem(w, 422, "cannot cancel")
+		case r.Method == "PUT" && len(parts) == 3 && parts[2] == "signature":
+			yes, isBool := body["accepted"].(bool)
+			switch {
+			case !isBool:
+				problem(w, 400, "accepted is required")
+				return
+			case s.Status != "SignatureVerificationRequired":
+				problem(w, 422, "no signature verification required")
+				return
+			case yes:
+				s.Status, s.Script, s.I = "SignatureVerificationAccepted", []string{"SignatureVerificationAccepted", "Captured"}, 0
+			default:
+				s.Status, s.Script, s.I = "SignatureVerificationRejected", nil, 0
+			}
+			writeJSON(w, 200, f.sessionJSON(s))
 		default:
 			problem(w, 404, "not found")
 		}
@@ -300,6 +412,10 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("idempotencyKey")
 		in := f.intents[parts[1]]
 		am, _ := body["amount"].(float64)
+		if f.refundStatus != 0 {
+			problem(w, f.refundStatus, "refund answer")
+			return
+		}
 		if key == "" || in == nil {
 			problem(w, 400, "bad request")
 			return
@@ -319,9 +435,66 @@ func (f *fakeDojo) handle(w http.ResponseWriter, r *http.Request) {
 		rid := f.id("re")
 		f.refunds[parts[1]+key] = rid
 		writeJSON(w, 200, map[string]any{"paymentIntentId": in.ID, "refundId": rid})
+	case len(parts) == 3 && parts[0] == "payment-intents" && r.Method == "POST":
+		in := f.intents[parts[1]]
+		held := in != nil && in.Manual && in.Status == "Authorized"
+		switch parts[2] {
+		case "captures":
+			am, _ := body["amount"].(float64)
+			if f.captureCode != 0 {
+				problem(w, f.captureCode, "capture answer")
+			} else if !held || am < 1 || int64(am) > in.Amount {
+				problem(w, 409, "cannot capture")
+			} else {
+				in.Status, in.Captures = "Captured", append(in.Captures, fCapture{int64(am), "Successful"})
+				writeJSON(w, 200, map[string]any{"captureId": f.id("cp"), "message": "ok"})
+			}
+		case "reversal":
+			if f.reverseCode != 0 {
+				problem(w, f.reverseCode, "reversal answer")
+			} else if !held {
+				problem(w, 409, "cannot reverse")
+			} else {
+				in.Status = "Reversed"
+				writeJSON(w, 200, map[string]any{"reversalId": f.id("rv")})
+			}
+		case "amount":
+			m, _ := body["amount"].(map[string]any)
+			v, _ := m["value"].(float64)
+			if !held || int64(v) < in.Amount {
+				problem(w, 400, "cannot change")
+				return
+			}
+			in.Amount = int64(v) // the documented field is the new total
+			writeJSON(w, 200, f.intentJSON(in))
+		default:
+			problem(w, 404, "no such route")
+		}
 	default:
 		problem(w, 404, "no such route")
 	}
+}
+
+// refundSession: a refund on the card machine. The end of its script "Captured"
+// is Dojo's word for a refund that went through.
+func (f *fakeDojo) refundSession(w http.ResponseWriter, term string, det map[string]any) {
+	sc, known := scripts[term]
+	if f.nextScript != nil {
+		sc, f.nextScript = f.nextScript, nil
+	}
+	m, _ := det["matchedRefund"].(map[string]any)
+	am, _ := m["amount"].(map[string]any)
+	v, _ := am["value"].(float64)
+	pid, _ := m["paymentIntentId"].(string)
+	in := f.intents[pid]
+	if !known || v < 1 || in == nil || int64(v) > in.Amount+in.Tips-in.Refunded {
+		problem(w, 400, "bad refund session")
+		return
+	}
+	s := &fSession{ID: f.id("ts"), Term: term, Script: sc, Status: "InitiateRequested", Refund: int64(v), Matched: pid}
+	f.sessions[s.ID] = s
+	f.order = append(f.order, s.ID)
+	writeJSON(w, 200, f.sessionJSON(s))
 }
 
 func (f *fakeDojo) advance(s *fSession) {
@@ -331,6 +504,20 @@ func (f *fakeDojo) advance(s *fSession) {
 	}
 	if s.Status == "Initiated" && s.I >= 2 {
 		s.Presented = true
+	}
+	if s.Refund > 0 {
+		if s.Status == "Captured" {
+			if in := f.intents[s.Matched]; in != nil {
+				in.Refunded += s.Refund
+			}
+			f.cardRefunds += s.Refund
+			s.Refund = 0
+			s.Script = nil
+		}
+		return
+	}
+	if in := f.intents[s.Intent]; in != nil && in.Manual && s.Status == "Authorized" && in.Status == "Created" {
+		in.Status, in.Auth = "Authorized", "AUTH01"
 	}
 	if s.Status == "Captured" {
 		if in := f.intents[s.Intent]; in.Status == "Created" {
@@ -346,15 +533,17 @@ func (f *fakeDojo) advance(s *fSession) {
 // ---- the broker ----
 
 type relayOpSpec struct {
-	Method      string   `json:"method"`
-	Path        string   `json:"path"`
-	Query       []string `json:"query"`
-	BodyMax     int      `json:"body_max"`
-	Idempotency string   `json:"idempotency_header"`
-	Binding     string   `json:"binding"`
-	Amount      string   `json:"amount"`
-	Currency    string   `json:"currency"`
-	Roles       []string `json:"roles"`
+	Method      string            `json:"method"`
+	Path        string            `json:"path"`
+	Query       []string          `json:"query"`
+	BodyMax     int               `json:"body_max"`
+	Idempotency string            `json:"idempotency_header"`
+	Binding     string            `json:"binding"`
+	Amount      string            `json:"amount"`
+	Currency    string            `json:"currency"`
+	Roles       []string          `json:"roles"`
+	BodyFields  []string          `json:"body_fields"`
+	BodyConst   map[string]string `json:"body_const"`
 }
 
 type manifestFile struct {
@@ -389,9 +578,11 @@ type fakeBroker struct {
 		amount, maxRefund  int64
 		currency, refundPI string
 	}
-	log  []string
-	keys []string
-	sent []string
+	after func(op string) // runs when Dojo has answered
+	hook  func(op string) // runs before a call reaches Dojo: another plugin call at the same moment
+	log   []string
+	keys  []string
+	sent  []string
 }
 
 func newBroker(f *fakeDojo, m manifestFile) *fakeBroker {
@@ -404,6 +595,16 @@ var (
 	relayValRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	paramRe    = regexp.MustCompile(`\{param:([a-z_]+)\}`)
 )
+
+// allowUndeclared adds the relay ops a till seam would need (they are listed in
+// docs/capability-matrix.md and are NOT in the manifest).
+func (b *fakeBroker) allowUndeclared() {
+	b.m.Connect.Relay[opRaiseHold] = relayOpSpec{Method: "POST", Path: "/payment-intents/{param:id}/amount", BodyMax: 256,
+		BodyFields: []string{"/amount/value", "/amount/currencyCode"}}
+	b.m.Connect.Relay[opMatchedCard] = relayOpSpec{Method: "POST", Path: "/terminal-sessions", BodyMax: 1024,
+		BodyFields: []string{"/terminalId", "/details/sessionType", "/details/matchedRefund/paymentIntentId", "/details/matchedRefund/amount/value", "/details/matchedRefund/amount/currencyCode"},
+		BodyConst:  map[string]string{"/details/sessionType": "MatchedRefund"}}
+}
 
 func (b *fakeBroker) refuse(code string) ([]byte, int32) {
 	j := errBody(code)
@@ -419,6 +620,19 @@ func ptr(m map[string]any, p string) any {
 	return cur
 }
 
+// leaves are the JSON pointers of a body's values.
+func leaves(m map[string]any, at string) map[string]bool {
+	out := map[string]bool{}
+	for k, v := range m {
+		if sub, ok := v.(map[string]any); ok && len(sub) > 0 {
+			maps.Copy(out, leaves(sub, at+"/"+k))
+		} else {
+			out[at+"/"+k] = true
+		}
+	}
+	return out
+}
+
 func contains(l []string, s string) bool {
 	for _, x := range l {
 		if x == s {
@@ -430,6 +644,9 @@ func contains(l []string, s string) bool {
 
 func (b *fakeBroker) providerCall(provider, op string, in []byte) ([]byte, int32) {
 	b.log = append(b.log, op)
+	if b.hook != nil {
+		b.hook(op)
+	}
 	if b.down {
 		return nil, -3
 	}
@@ -486,6 +703,19 @@ func (b *fakeBroker) providerCall(provider, op string, in []byte) ([]byte, int32
 		if spec.BodyMax == 0 || len(j) > spec.BodyMax {
 			return b.refuse("invalid_request")
 		}
+		if len(spec.BodyFields) == 0 {
+			b.f.t.Errorf("%s: an open body", op) // every body of this plugin is a closed list
+		}
+		for p := range leaves(env.Body, "") {
+			if !contains(spec.BodyFields, p) {
+				return b.refuse("invalid_request")
+			}
+		}
+		for p, want := range spec.BodyConst {
+			if ptr(env.Body, p) != want {
+				return b.refuse("invalid_request")
+			}
+		}
 		body = env.Body
 		b.sent = append(b.sent, op+" "+string(j))
 	} else if spec.BodyMax > 0 && spec.Method != "GET" && op != "intent_cancel" {
@@ -538,6 +768,9 @@ func (b *fakeBroker) providerCall(provider, op string, in []byte) ([]byte, int32
 	}
 	out, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if b.after != nil {
+		b.after(op)
+	}
 	if b.lose == op {
 		if b.loseN--; b.loseN <= 0 {
 			b.lose = ""

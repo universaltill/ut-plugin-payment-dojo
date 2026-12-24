@@ -52,6 +52,11 @@ jobs:
       - name: Package release artifact
         run: scripts/package.sh
 
+      # A tag pushed by hand must not publish either (RELEASE_HOLD).
+      - name: Is a release allowed?
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'push' || inputs.publish
+        run: scripts/release-allowed.sh
+
       - name: Create GitHub Release (unsigned bundle — not for production till import; use the Marketplace)
         if: startsWith(github.ref, 'refs/tags/v')
         env:

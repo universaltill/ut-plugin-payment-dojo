@@ -10,6 +10,7 @@
 #   MARKETPLACE_CHANNEL       default: stable
 set -euo pipefail
 cd "$(dirname "$0")/.."
+scripts/release-allowed.sh
 
 : "${MARKETPLACE_BASE_URL:?MARKETPLACE_BASE_URL is required}"
 CHANNEL=${MARKETPLACE_CHANNEL:-stable}

@@ -20,8 +20,8 @@ name: Auto-tag release
 # steps (tag-vs-manifest check, GitHub Release) run exactly as they would for
 # a tag a human had pushed.
 #
-# This file is identical across the plugin repos that carry it; the only
-# per-repo input is the repo's own manifest.json, read generically.
+# This file is the one the other plugin repos carry, plus the RELEASE_HOLD
+# step; the only other per-repo input is manifest.json, read generically.
 
 on:
   push:
@@ -39,8 +39,15 @@ jobs:
         with:
           fetch-depth: 0   # need full tag history, not just the latest commit
 
+      # Dojo only: while RELEASE_HOLD exists a merge must not publish anything.
+      - name: Is a release allowed?
+        id: hold
+        run: |
+          if scripts/release-allowed.sh; then echo "allowed=true" >> "$GITHUB_OUTPUT"; else echo "allowed=false" >> "$GITHUB_OUTPUT"; fi
+
       - name: Tag if manifest.json's version has no matching tag yet
         id: tag
+        if: steps.hold.outputs.allowed == 'true'
         run: |
           set -euo pipefail
           version=$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")

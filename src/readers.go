@@ -7,9 +7,15 @@ package main
 // InUse, Offline); anything unclear is "unknown", which stays selectable: a
 // health check never declines a sale.
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"regexp"
+)
 
-const maxReaders = 16
+const (
+	maxReaders  = 16  // the contract: rows of one answer
+	maxMachines = 250 // machines looked at, so a state beyond the 16th is still known
+)
 
 type readerState struct {
 	ReaderID string `json:"reader_id"`
@@ -41,8 +47,9 @@ func stateReason(code string) (state, reason string) {
 	return "unknown", code
 }
 
-func listTerminals(b brokerAPI) ([]terminalInfo, string) {
-	raw, ok := call(b, opTerminalsList, struct{}{})
+// listTerminals is Dojo's machine list; with a tid only the machine that has it.
+func listTerminals(b brokerAPI, tid string) ([]terminalInfo, string) {
+	raw, ok := call(b, opTerminalsList, map[string]string{"tid": tid})
 	if !ok {
 		return nil, "network_error"
 	}
@@ -60,11 +67,11 @@ func listTerminals(b brokerAPI) ([]terminalInfo, string) {
 
 // readerStates answers with ONE terminals_list call for all refs (core gives
 // the hook about 3 s in total).
-func readerStates(b brokerAPI, refs []string) []readerState {
+func readerStates(b brokerAPI, refs []string, manualTID bool) []readerState {
 	if len(refs) > maxReaders {
 		refs = refs[:maxReaders]
 	}
-	terms, listErr := listTerminals(b)
+	terms, listErr := listTerminals(b, "")
 	have := map[string]string{}
 	for _, t := range terms {
 		have[t.ID] = t.State
@@ -72,8 +79,16 @@ func readerStates(b brokerAPI, refs []string) []readerState {
 	out := make([]readerState, 0, len(refs))
 	for _, ref := range refs {
 		rs := readerState{ReaderID: ref, State: "unknown"}
+		_, listed := dojoTerminal(ref)
 		switch {
-		case func() bool { _, ok := dojoTerminal(ref); return !ok }():
+		case !listed && manualTID && tidRe.MatchString(ref) && listErr == "":
+			// A typed TID: a second call, only for shops that typed one.
+			if t, why := listTerminals(b, ref); why == "" && len(t) == 1 {
+				rs.State = t[0].State
+			} else if why == "" {
+				rs.State, rs.Reason = "needs_setup", declineInvalidReader
+			}
+		case !listed:
 			rs.Reason = declineInvalidReader
 		case listErr != "":
 			rs.State, rs.Reason = stateReason(listErr)
@@ -86,7 +101,7 @@ func readerStates(b brokerAPI, refs []string) []readerState {
 }
 
 func listReaders(b brokerAPI) ([]listedReader, string) {
-	terms, reason := listTerminals(b)
+	terms, reason := listTerminals(b, "")
 	if reason != "" {
 		return nil, reason
 	}
@@ -102,7 +117,7 @@ func listReaders(b brokerAPI) ([]listedReader, string) {
 
 // readersAnswer is the stdout JSON of the hook. Any other op answers an empty
 // list.
-func readersAnswer(b brokerAPI, p eventPayload) []byte {
+func readersAnswer(b brokerAPI, manualTID bool, p eventPayload) []byte {
 	switch p.Op {
 	case "list":
 		rows, reason := listReaders(b)
@@ -113,8 +128,39 @@ func readersAnswer(b brokerAPI, p eventPayload) []byte {
 		out, _ := json.Marshal(resp)
 		return out
 	case "state":
-		out, _ := json.Marshal(map[string]any{"readers": readerStates(b, p.Readers)})
+		out, _ := json.Marshal(map[string]any{"readers": readerStates(b, p.Readers, manualTID)})
 		return out
 	}
 	return []byte(`{"readers":[]}`)
+}
+
+// tidRe is a TID, the "8-digit identifier printed on receipts" (API schema
+// TerminalProperties); Dojo's virtual test machines end in letters (SIP0).
+var tidRe = regexp.MustCompile(`^[0-9A-Za-z]{8}$`)
+
+// resolveReader is the machine to charge. A manager may type the TID printed on
+// the receipt instead of picking from the list (Dojo's go-live checklist asks
+// for one of the two): it is looked up in Dojo's list on each payment. Dojo
+// documents no lookup by TID. The TID is never logged, listed or stored here.
+func (c *charger) resolveReader(id string) (reader, reason string) {
+	if _, ok := dojoTerminal(id); ok {
+		return id, ""
+	}
+	if !c.opts.manualTID || !tidRe.MatchString(id) {
+		return "", declineInvalidReader // not a machine id this plugin listed
+	}
+	if !c.canCall() {
+		return "", declineNetwork
+	}
+	terms, why := listTerminals(c.b, id)
+	switch {
+	case why != "":
+		if reason = brokerDecline(why); reason == declineUnknown {
+			reason = declineNetwork // only the list was asked for: nothing is on a machine
+		}
+		return "", reason
+	case len(terms) != 1:
+		return "", declineInvalidReader
+	}
+	return terms[0].ID, ""
 }
