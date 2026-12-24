@@ -1,0 +1,54 @@
+# Review record: Dojo, the full feature set (ut-docs#8546; #8574 to #8580)
+
+**Independent review: pending.** Everything here is **tested only against a fake** built from Dojo's published documents. No call was made to Dojo, sandbox or live.
+
+## What changed
+
+- **Sales of unknown outcome** (#8575). An earlier call of the same sale is settled before anything else. No refusal of a repeat frees the sale. The record is written and read back
+  before a session is asked for; without it nothing is sent. One file per payment, so two sales at once cannot lose a record. New: `payment.dojo.cancel`, `payment.dojo.status`, and a wait of
+  285 seconds where the till supports it (30 seconds as before where it does not).
+- **Refunds** (#8576). One record per refund. A repeat looks first; no refusal of a repeat frees the refund; the same amount again after a lost answer is paid once; split refunds that stop halfway say
+  `refund_partial` and the repeat sends only the rest. Only codes on the contract's fixed list are sent (ut-docs PR 8775).
+- **Off by default** (`dojo_capabilities_preview`): typed TID (#8574), slip text and signature question (#8578), tip screen (#8579), holds with capture and release (#8577).
+- **No way in at all**: refund on the machine (matched, unlinked) and raising a hold. The till has no seam, the manifest has no relay op.
+- **Merging cannot publish.** Before, a merge with a new version tagged itself and uploaded an unapproved release. `RELEASE_HOLD` now stops tag, GitHub release and upload. Approval was already
+  off (`AUTO_APPROVE=false`, read with `gh variable list`).
+- `docs/capability-matrix.md`, `docs/webhooks-design.md` (#8580, design only).
+
+## Risks for the reviewer
+
+1. **`keyTrust`, one hour** (`refund.go`). When money shows on the payment, the same key is sent again only within an hour. Dojo documents the key but not how long it is remembered. If it forgets sooner, a repeat within the hour pays twice.
+2. **Money nobody here booked** (another till, Dojo's portal) stops a refund of the same or a smaller amount (`refund_not_sent`). Safe, but after a large refund in the portal a small one from the till is refused; the way out is the portal.
+3. **An open refund of another amount** blocks until Dojo shows it, however long that takes. The way out for the cashier: refund the first amount again; it is paid once.
+4. **`not_found`** (`status.go`) is said when the record shows that no session was asked for, or when Dojo shows the open intent without one. It relies on `terminalSessionHistory` being complete. If it lags, the next try asks for a second session on the
+   same intent; Dojo documents 409 for that, and a refused repeat stays unknown.
+5. **A capture whose request never arrived** stays unknown for ever and a manager must close it. Sending it again could capture twice: Dojo has no key for it.
+6. **`Declined` and `Canceled` of a session are believed** without reading the intent. Dojo's go-live list does the same.
+7. **Wait of 285 seconds**: how long a Dojo session itself waits is not documented. It cancels 45 seconds before the end.
+8. **Card details**: scheme, last four digits, entry mode, verification and auth code are read now, for the receipt. The masked number, name and expiry are dropped in the translation layer. No TID in a log or record.
+9. **Manifest**: new permission `blob:own`, entry `hold`, six hooks, three relay ops. The changed connect block waits for review in the cloud. ut-cloud needs the same ops in its seed (branch `feat/8546-dojo-relay-ops`, not pushed).
+10. **universal-till #3124 must be merged first**: until then the till refuses every Dojo refund.
+
+## Tests
+
+`go test ./...` (host), the real module on a fake host (`wasm_test.go`), `GOOS=wasip1 go vet`, `validate.sh`, `validate.test.sh`, `release-allowed.test.sh`, `guard-plugin-i18n.sh`, `check-version-bump.test.sh`.
+
+Written first and red on the old code:
+
+```
+no reader: the first payment is still unknown, got {approved:false ... reason:reader_not_bound}
+the first payment was declined: that is the answer, got {... reason:outcome_unknown}
+refuse: approved without a record: {approved:true ...}
+Dojo refuses the repeat: want outcome_unknown, got "refund_denied"
+drop: refunded without a record
+300 once, got 600
+got "refund_denied", 1000                       (a full refund with a lost answer)
+{amount:300 booked:0 want:refund_not_sent}: got ""
+FAIL [publish.sh refuses before it uploads]
+```
+
+The tests of the new hooks (cancel, status, signature, receipt, tips, TID, holds, refunds on the machine) were written **after** the code; the mutations below stand in for the red run.
+
+MUTATIONS
+
+**Not run:** Dojo's sandbox, a real machine, a real till with this plugin, core with the new hooks (they are not merged), the marketplace scan.
