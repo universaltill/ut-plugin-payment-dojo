@@ -25,7 +25,7 @@ State of 24 December 2026, plugin 0.2.0 (epic ut-docs#8546). Sources: Dojo's Ope
 | Slip on the till's receipt | `receipt.lines` on the session; card details on the intent | yes, `receipt_text` and `payment.dojo.receipt` | preview | fake | the hook in core (ut-docs#8590) |
 | Receipt by email | `POST /payment-intents/{id}/receipt` | no | no | | the till sends no customer address to a plugin (contract, section E) |
 | Tip on the machine | `config.payment.tipsAllowed`; `tipsAmount` read back | yes, setting `dojo_tips_on_machine` | preview | fake | does the machine show a tip screen? Not documented |
-| Tip taken on the till | `tipsAmount` | charged inside the amount | yes | fake | the cloud's amount check knows no tip for Dojo, so Dojo's reports do not show it as a tip |
+| Tip taken on the till | `tipsAmount` | charged inside the amount | yes | fake | the relay op has no tip pointer for Dojo, so Dojo's reports do not show it as a tip |
 | Tip choices on the machine | nothing found in the API | no | no | | |
 | Pre-authorisation | `captureMode: Manual`, `autoExpireIn` under 7 days (PAC, pre-authorisation) | yes, entry flag `hold` | preview | fake | holds in core (ut-docs#8590) |
 | Capture, full and part | `POST /payment-intents/{id}/captures`; no idempotency key | yes, sent once, then only read | with a hold | fake | same; the cloud does not check the amount of this op |
@@ -44,20 +44,38 @@ State of 24 December 2026, plugin 0.2.0 (epic ut-docs#8546). Sources: Dojo's Ope
 5. **ut-cloud relay binding**: no check for the amount of a capture (its body holds no currency), and no tip pointer for Dojo.
 6. **Contract**: `.refund_card`, `.increment` ("later work"), more words for the waiting panel.
 
-7. **ut-cloud refund check** (`refundrules.json`, branch of ut-docs#8548): the Dojo rule takes the paid amount from `/amount/value`. Dojo keeps a tip beside it (`totalAmount` = with the tip), so a tip taken on the machine could not be refunded.
-   For a hold captured in part, `amount` is the held total, more than was taken; the plugin itself stops at what was captured.
+7. **ut-cloud seed** (branch of ut-docs#8548) must take five ops from this manifest, body lists and pins included: `intent_create_tips`, `intent_create_hold`, `session_signature`, `intent_capture`, `intent_reversal`.
+   Until then the preview functions that need them end in `not_configured`, with nothing sent. The ops of an ordinary sale and refund equal that seed.
+8. **ut-cloud refund check** (same branch): its Dojo rule has no `key_life_hours`, so it never passes on a repeat with the same key. It asks Dojo for `refundedAmount` and, after ten minutes, lets a refund go again that Dojo does not show.
+   A lost refund that Dojo **does** show therefore stays unknown in the till until a manager closes it. The answer to question 1 would allow a value there.
+
+## Tip fields, as documented
+
+| Field | What Dojo writes | Source |
+|---|---|---|
+| `amount` | "The amount intended to be collected by this payment intent **excluding** `tipsAmount` `serviceChargeAmount` and `cashbackAmount`." | API document, schema `PaymentIntent` |
+| `tipsAmount` | "The tip amount."; may be null | same |
+| `totalAmount` | "The total amount after applying discounts and taxes."; tips are not named; may be null | same |
+| together | worked example: `amount` 1000, `tipsAmount` 200, `totalAmount` 1200, on an open (`Created`) intent | <https://docs.dojo.tech/development-resources/change-amount>, "Change tip amount" |
+| `refundedAmount` | an integer in minor units, no currency; may be null | API document, schema `PaymentIntent` |
+
+So the total holds the tip, by one example. Against it: the API document's own example answer for the tip call shows `totalAmount` 1000 and no tip, and a `Captured` payment with a tip is shown nowhere.
+That a refund may include the tip is not written either. The larger of `totalAmount` and `amount + tipsAmount` is what this plugin takes too (`taken()`). It is too high only for a hold captured in part; there `captures[].amount` says what was taken.
 
 ## What the plugin sends to `POST /terminal-sessions`
 
 Exactly `terminalId`, `details.sessionType` = `"Sale"` and `details.sale.paymentIntentId`. Holds, tips, receipts, signature and cancel need no other session type and no other field: a hold is `captureMode` `"Manual"` with
-`autoExpireAction` and `autoExpireIn`, and tips are `config.payment.tipsAllowed`, all on `POST /payment-intents`. So the cloud can pin `sessionType` to `Sale`.
+`autoExpireAction` and `autoExpireIn`, and tips are `config.payment.tipsAllowed`, all on `POST /payment-intents`, each through its own relay op with a closed body, so an ordinary sale can carry neither. So the cloud can pin `sessionType` to `Sale`.
 A matched refund on the machine, if the till ever gets the seam, needs its own relay op and never this one.
 
-Relay ops to add with seam 6 (nobody may add them before):
+Relay ops to add with seam 6 (nobody may add them before; the cloud also wants an idempotency header on a bound op, and Dojo documents none for a session):
 
 ```json
-"intent_amount":           {"method": "POST", "path": "/payment-intents/{param:id}/amount", "body_max": 256},
-"session_refund_matched":  {"method": "POST", "path": "/terminal-sessions", "body_max": 1024}
+"intent_amount":           {"method": "POST", "path": "/payment-intents/{param:id}/amount", "body_max": 256, "body_fields": ["/amount/value", "/amount/currencyCode"]},
+"session_refund_matched":  {"method": "POST", "path": "/terminal-sessions", "body_max": 1024, "binding": "refund", "amount": "/details/matchedRefund/amount/value",
+                            "body_fields": ["/terminalId", "/details/sessionType", "/details/matchedRefund/paymentIntentId",
+                                            "/details/matchedRefund/amount/value", "/details/matchedRefund/amount/currencyCode"],
+                            "body_const": {"/details/sessionType": "MatchedRefund"}}
 ```
 
 ## Questions for Dojo (for the mail of ut-docs#8581)

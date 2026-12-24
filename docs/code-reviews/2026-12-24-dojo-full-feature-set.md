@@ -13,6 +13,7 @@
 - **No way in at all**: refund on the machine (matched) and raising a hold. The till has no seam, the manifest has no relay op.
 - **Not built, on purpose**: Dojo's `UnlinkedRefund` (any amount to any card). `POST /terminal-sessions` carries `sessionType` `Sale` and the payment intent, nothing else.
 - `binding_mismatch` from the cloud's refund check is `refund_not_sent` on a first try and stays unknown on a repeat.
+- **Closed relay bodies** (ut-docs#8548): every op with a body lists its fields, `sessionType` is pinned to `Sale`, `captureMode` to `Auto`. Holds and tips have their own ops. The cloud parser of commit 47c81b383 and a Dojo copy of its parity test pass; the manifest before this change failed ("a refund body needs body_fields").
 - **`not_charged: true`** on a decline when Dojo's intent is open, has no capture, and every session on it was declined or cancelled. One more read per declined sale. Left out for a second intent of the same sale, a refused signature, and when the intent cannot be read.
 - **Merging cannot publish.** Before, a merge with a new version tagged itself and uploaded an unapproved release. `RELEASE_HOLD` now stops tag, GitHub release and upload. Approval was already
   off (`AUTO_APPROVE=false`, read with `gh variable list`).
@@ -29,9 +30,10 @@
 6. **`Declined` and `Canceled` of a session are believed** without reading the intent. Dojo's go-live list does the same.
 7. **Wait of 285 seconds**: how long a Dojo session itself waits is not documented. It cancels 45 seconds before the end.
 8. **Card details**: scheme, last four digits, entry mode, verification and auth code are read now, for the receipt. The masked number, name and expiry are dropped in the translation layer. No TID in a log or record.
-9. **Manifest**: new permission `blob:own`, entry `hold`, six hooks, three relay ops. The changed connect block waits for review in the cloud. ut-cloud needs the same ops in its seed (branch `feat/8546-dojo-relay-ops`, not pushed).
+9. **Manifest**: new permission `blob:own`, entry `hold`, six hooks, five relay ops, closed bodies. The changed connect block waits for review in the cloud. ut-cloud needs the five new ops in its seed, on top of the branch of ut-docs#8548.
 10. **An intent we asked Dojo to cancel, whose cancel answer was lost, after a sale of unknown outcome**: Dojo then answers 404 and the sale stays unknown until a manager closes it. Safe, but a dead end for that sale.
-11. **universal-till #3124 must be merged first**: until then the till refuses every Dojo refund.
+11. **A lost refund that Dojo did make stays unknown** with the cloud's refund check (ut-docs#8548): it never passes on a repeat for Dojo. A manager closes it. Safe, but more work for the shop than the plugin alone would need.
+12. **universal-till #3124 must be merged first**: until then the till refuses every Dojo refund.
 
 ## Tests
 
