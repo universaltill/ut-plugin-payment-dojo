@@ -123,3 +123,30 @@ func closeLeg(st blobStore, clk clock, o otherLeg, state string) error {
 	r.Legs[o.leg].State = state
 	return saveRefund(st, clk, r)
 }
+
+// applyClosed takes the decisions of a manager about unknown refunds of this
+// sale (contract: closed_refunds): "refunded" counts the open legs as done,
+// "not_refunded" forgets them. Only open legs change, never this refund's
+// own record. Best effort: a record that cannot be changed stays open, so it
+// keeps blocking, which is safe.
+func applyClosed(st blobStore, clk clock, self string, closed []closedRefund) {
+	for _, c := range closed {
+		state := map[string]string{"refunded": legDone, "not_refunded": legVoid}[c.Decision]
+		if state == "" || c.RefundID == "" || c.RefundID == self {
+			continue
+		}
+		r, found, err := loadRefund(st, c.RefundID)
+		if err != nil || !found {
+			continue
+		}
+		changed := false
+		for i := range r.Legs {
+			if l := &r.Legs[i]; l.State == legPrepared || l.State == legSent {
+				l.State, changed = state, true
+			}
+		}
+		if changed && saveRefund(st, clk, r) == nil {
+			logf("dojo: a refund closed by a manager no longer blocks (%s)", c.Decision)
+		}
+	}
+}

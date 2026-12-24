@@ -371,8 +371,8 @@ func (c *charger) run() outcome {
 	if !o.approved && c.owed && !o.proved {
 		o.reason = declineUnknown
 	}
-	if !o.approved && o.proved {
-		o.notCharged = c.nothingTaken()
+	if !o.approved && o.proved && c.a.Sent {
+		o = c.checkDecline(o)
 	}
 	if o.approved || o.reason != declineUnknown {
 		if c.a.Event != "" {
@@ -390,12 +390,21 @@ func (c *charger) run() outcome {
 // with no capture, and every session on it, ours among them, was declined or
 // cancelled. Anything less, or no time to look: false, and the till only hears
 // the decline.
-func (c *charger) nothingTaken() bool {
-	if c.a.Seq != 0 || c.a.Intent == "" || c.a.Session == "" {
-		return false
-	}
+// checkDecline reads the intent after a session ended without money: the
+// decline stands only while the intent is still open (Created). Anything else,
+// or no answer, is unknown.
+func (c *charger) checkDecline(o outcome) outcome {
 	in, _ := c.intent(c.a.Intent)
-	if in == nil || in.Status != iCreated || len(in.Captures) > 0 {
+	if in == nil || in.Status != iCreated {
+		logf("dojo: the session ended without money, the payment does not say so")
+		return refused(declineUnknown)
+	}
+	o.notCharged = c.nothingTaken(in)
+	return o
+}
+
+func (c *charger) nothingTaken(in *intentState) bool {
+	if c.a.Seq != 0 || c.a.Intent == "" || c.a.Session == "" || len(in.Captures) > 0 {
 		return false
 	}
 	ours := false
@@ -620,10 +629,13 @@ func (c *charger) createIntent() (outcome, bool) {
 
 func (c *charger) createSession(reader string) outcome {
 	if cancelAsked(c.st, c.req.Event) {
-		// Cancel was pressed before anything was on the machine.
-		if !c.dropIntent() && c.owed {
+		// Cancel was pressed. If a session request of this try may have been
+		// sent, it may be live on the machine: the history of the intent does
+		// not have to list it. Then nothing is cancelled and nothing proven.
+		if c.owed {
 			return refused(declineUnknown)
 		}
+		c.dropIntent()
 		return ended(declineCancelled)
 	}
 	c.a.Sent = true

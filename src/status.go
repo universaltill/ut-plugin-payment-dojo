@@ -6,7 +6,10 @@ package main
 // the authorize leaves, with no call. Otherwise Dojo is asked. The only thing
 // written is that the till now knows the end of a try.
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 func statusAnswer(b brokerAPI, clk clock, st blobStore, p eventPayload) []byte {
 	say := func(m map[string]any) []byte {
@@ -60,8 +63,15 @@ func statusAnswer(b brokerAPI, clk clock, st blobStore, p eventPayload) []byte {
 			}
 		}
 		if c.a.Session == "" {
-			// The record is written before a session is asked for: none was, or
-			// Dojo shows none on the open intent. Nothing is on a machine.
+			if a.Sent {
+				// A session request may have been sent, and Dojo's history
+				// lists "past events": it may not show a live one.
+				return pending("")
+			}
+			if !a.Done && clk.now().Sub(time.Unix(a.At, 0)) <= planFor(maxWait).gate {
+				return pending("") // the authorize may still be on its way to the machine
+			}
+			// The record is written before a session is asked for: none was.
 			return say(map[string]any{"outcome": "not_found"})
 		}
 	}

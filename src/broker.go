@@ -378,14 +378,15 @@ func stateOf(status string) string {
 // Core's card reader registry keeps a reader id of the shape
 // <prefix>_<letters and digits>. Dojo's terminal ids are documented as
 // tm_<24 hex> (production) and tm_sandbox_<24 hex> (sandbox) and contain an
-// underscore, so they are carried reversibly: "dt_" + the 24 hex, or "ds_" +
-// the 24 hex for a sandbox terminal. [U] other id shapes: they are not listed.
+// underscore, so they are carried reversibly: "dt_" + the rest, or "ds_" +
+// the rest for a sandbox terminal. Dojo's schema example is tm_sandbox_amxm22C23,
+// so the rest is letters and digits, not only hex.
 
 var (
-	termProdRe = regexp.MustCompile(`^tm_([0-9a-f]{24})$`)
-	termSandRe = regexp.MustCompile(`^tm_sandbox_([0-9a-f]{24})$`)
-	refProdRe  = regexp.MustCompile(`^dt_([0-9a-f]{24})$`)
-	refSandRe  = regexp.MustCompile(`^ds_([0-9a-f]{24})$`)
+	termProdRe = regexp.MustCompile(`^tm_([A-Za-z0-9]{1,64})$`)
+	termSandRe = regexp.MustCompile(`^tm_sandbox_([A-Za-z0-9]{1,64})$`)
+	refProdRe  = regexp.MustCompile(`^dt_([A-Za-z0-9]{1,64})$`)
+	refSandRe  = regexp.MustCompile(`^ds_([A-Za-z0-9]{1,64})$`)
 	registryRe = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}_[A-Za-z0-9]{1,64}$`)
 )
 

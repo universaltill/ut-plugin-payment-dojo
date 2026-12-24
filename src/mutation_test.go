@@ -180,8 +180,8 @@ func TestAnHeirThatWasStoppedStillBlocksOtherAmounts(t *testing.T) {
 }
 
 func TestARefundThatALaterOneTookOverIsNotSentAgain(t *testing.T) {
-	r, pi := lost(t, true)
-	if _, reason := r.refund("rf-2", one(pi, 300, 1000, 0)); reason != "" {
+	r, pi := lost(t, false)
+	if _, reason := r.refund("rf-2", one(pi, 300, 1000, 0)); reason != "" || r.refunded(pi) != 300 {
 		t.Fatal(reason)
 	}
 	n := r.refundPosts()
@@ -377,7 +377,7 @@ func onDecline(r *rig, f func(*fIntent)) {
 			return
 		}
 		for _, s := range r.f.sessions {
-			if s.Status == "Declined" {
+			if s.Status == "Declined" || s.Status == "Canceled" {
 				f(r.f.intents[s.Intent])
 			}
 		}

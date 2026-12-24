@@ -106,15 +106,13 @@ func TestTheSameAmountAgainAfterALostAnswerCountsOnce(t *testing.T) {
 			t.Fatal(reason)
 		}
 		r.later()
-		if ref, reason := r.refund("rf-2", one(pi, 300, 1000, 0)); reason != "" || ref == "" {
-			t.Fatalf("got %q %q", ref, reason)
+		// The money shows: Dojo may have forgotten the key, so nothing is
+		// sent. A manager closes it.
+		if _, reason := r.refund("rf-2", one(pi, 300, 1000, 0)); reason != declineUnknown {
+			t.Fatalf("got %q", reason)
 		}
 		if r.refunded(pi) != 300 {
 			t.Fatalf("300 once, got %d", r.refunded(pi))
-		}
-		// A third one, now that the till has booked 300, is real.
-		if _, reason := r.refund("rf-3", one(pi, 300, 1000, 300)); reason != "" || r.refunded(pi) != 600 {
-			t.Fatalf("a real second refund must go: %q, %d", reason, r.refunded(pi))
 		}
 	})
 	t.Run("it never arrived", func(t *testing.T) {
@@ -227,7 +225,11 @@ func TestSplitRefundThatStopsHalfwayIsPartialAndTheRepeatSendsOnlyTheRest(t *tes
 			t.Errorf("%s: want refund_partial, got %q", how, reason)
 		}
 		r.b.hook, r.f.refundStatus = nil, 0
-		if _, reason := r.refund("rf", split(p1, p2, 500, 300)); reason != "" {
+		want := ""
+		if how == "lost" {
+			want = declineRefundPart // the second part shows: never sent again
+		}
+		if _, reason := r.refund("rf", split(p1, p2, 500, 300)); reason != want {
 			t.Errorf("%s: the repeat: %q", how, reason)
 		}
 		if r.refunded(p1) != 500 || r.refunded(p2) != 300 {
@@ -237,7 +239,7 @@ func TestSplitRefundThatStopsHalfwayIsPartialAndTheRepeatSendsOnlyTheRest(t *tes
 }
 
 // The done record of a finished refund cannot be saved: the money went, so the
-// answer is approved, and nothing goes twice.
+// answer is approved, and nothing goes twice: a repeat is unknown.
 func TestARefundThatWentIsApprovedEvenWhenItsEndCannotBeSaved(t *testing.T) {
 	r := newRig(t)
 	pi := r.sell("s1", 1000)
@@ -251,7 +253,7 @@ func TestARefundThatWentIsApprovedEvenWhenItsEndCannotBeSaved(t *testing.T) {
 	}
 	r.fixStorage()
 	r.b.after = nil
-	if _, reason := r.refund("rf", one(pi, 300, 1000)); reason != "" || r.refunded(pi) != 300 {
+	if _, reason := r.refund("rf", one(pi, 300, 1000)); reason != declineUnknown || r.refunded(pi) != 300 {
 		t.Fatalf("the repeat: %q, %d", reason, r.refunded(pi))
 	}
 }
@@ -297,8 +299,8 @@ func TestRefundLeavesNoIdInTheLog(t *testing.T) {
 }
 
 // The WHOLE payment went back, the answer was lost, and the cashier refunds it
-// again under a new id: Dojo now calls the payment Refunded.
-func TestAFullRefundWithALostAnswerCanBeSettledByANewOne(t *testing.T) {
+// again under a new id: Dojo now calls the payment Refunded. Nothing is sent.
+func TestAFullRefundWithALostAnswerIsNotPaidTwice(t *testing.T) {
 	r := newRig(t)
 	pi := r.sell("s1", 1000)
 	r.b.lose, r.b.loseN = "refund", 1
@@ -306,7 +308,7 @@ func TestAFullRefundWithALostAnswerCanBeSettledByANewOne(t *testing.T) {
 		t.Fatal(reason)
 	}
 	r.later()
-	if _, reason := r.refund("rf-2", one(pi, 1000, 1000, 0)); reason != "" || r.refunded(pi) != 1000 {
+	if _, reason := r.refund("rf-2", one(pi, 1000, 1000, 0)); reason != declineUnknown || r.refunded(pi) != 1000 {
 		t.Fatalf("got %q, %d", reason, r.refunded(pi))
 	}
 	if _, reason := r.refund("rf-3", one(pi, 1000, 1000, 1000)); reason != declineRefundDenied {

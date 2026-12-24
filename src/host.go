@@ -87,6 +87,14 @@ type eventPayload struct {
 	HeldAmount int64  `json:"held_amount"` // .capture, .release
 	PromptID   string `json:"prompt_id"`   // .prompt
 	Answer     string `json:"answer"`      // .prompt: accept | reject
+
+	ClosedRefunds []closedRefund `json:"closed_refunds"` // .refund: what a manager decided
+}
+
+// closedRefund is an unknown refund a manager closed (contract: closed_refunds).
+type closedRefund struct {
+	RefundID string `json:"refund_id"`
+	Decision string `json:"decision"` // refunded | not_refunded
 }
 
 type event struct {

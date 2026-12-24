@@ -97,11 +97,6 @@ const (
 	// callAlive: a plugin call lives 30 s at most. A record touched later than
 	// this may belong to a call that is running now.
 	callAlive = 90 * time.Second
-	// keyTrust: how long the same idempotency key is taken to mean "the same
-	// refund" when the money may already have moved. Dojo documents the key
-	// ("to recognize subsequent retries of the same request") but not for how
-	// long it is remembered [U].
-	keyTrust = time.Hour
 )
 
 func refundKey(event, ref string, amount int64) string {
@@ -133,6 +128,7 @@ func refundMain(b brokerAPI, clk clock, st blobStore, ev event) (ref, reason str
 		logf("dojo: refund: %v", err)
 		return "", declineUnknown // it may have been sent: we cannot see it
 	}
+	applyClosed(st, clk, ev.ID, ev.Payload.ClosedRefunds)
 	legs, why := planLegs(ev.Payload)
 	owed := false // an earlier call of this refund may have moved money the till does not know of
 	for _, l := range rec.Legs {
@@ -386,9 +382,10 @@ func (f *refunder) send(i int) string {
 		if why != "" || in.Refunded < l.Base {
 			return declineUnknown
 		}
-		if in.Refunded > l.Base && f.clk.now().Sub(time.Unix(l.At, 0)) > keyTrust {
-			// Money shows, and Dojo may have forgotten the key: a repeat could
-			// pay twice, and the money may be another refund's.
+		if in.Refunded > l.Base {
+			// Money shows. Dojo does not say how long it keeps a key: a
+			// repeat could pay twice, and the money may be another refund's.
+			// A manager closes it (closed_refunds).
 			return declineUnknown
 		}
 	}

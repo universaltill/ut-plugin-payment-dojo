@@ -168,6 +168,9 @@ type fakeDojo struct {
 	refundStatus int // when set, every refund request is answered with it and nothing moves
 	// newestFirst lists terminalSessionHistory newest first: the order is not documented [U].
 	newestFirst bool
+	// hideLive leaves sessions that still run out of terminalSessionHistory:
+	// Dojo calls it "the past events of the terminal session".
+	hideLive bool
 }
 
 func newFake(t *testing.T) *fakeDojo {
@@ -223,6 +226,9 @@ func (f *fakeDojo) intentJSON(in *fIntent) map[string]any {
 	hist := []any{}
 	for _, sid := range in.Sessions {
 		s := f.sessions[sid]
+		if f.hideLive && (s.Status == "InitiateRequested" || s.Status == "Initiated" || s.Status == "SignatureVerificationRequired") {
+			continue
+		}
 		h := map[string]any{"terminalSession": map[string]any{"id": s.ID, "status": s.Status, "terminalId": s.Term}}
 		if f.newestFirst {
 			hist = append([]any{h}, hist...)

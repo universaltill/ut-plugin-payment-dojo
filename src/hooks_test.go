@@ -195,8 +195,8 @@ func TestStatusWithoutProofIsPendingAndNotFoundNeedsDojosAnswer(t *testing.T) {
 		t.Errorf("Dojo did not answer: %v", m)
 	}
 	r.b.down = false
-	if m := r.status(t, "evt-1", 500); m["outcome"] != "not_found" {
-		t.Errorf("Dojo shows no session on the open intent: %v", m)
+	if m := r.status(t, "evt-1", 500); m["outcome"] != "pending" {
+		t.Errorf("a session request was sent: the history may not list it yet: %v", m)
 	}
 	if o := r.pay("evt-1", refOK, 500, "GBP"); !o.approved || r.count("POST /payment-intents") != 1 {
 		t.Errorf("the same request goes on, on the same intent: %+v", o)

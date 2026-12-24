@@ -28,6 +28,7 @@ State of 24 December 2026, plugin 0.2.0 (epic ut-docs#8546). Sources: Dojo's Ope
 | Tip taken on the till | `tipsAmount` | charged inside the amount | yes | fake | the relay op has no tip pointer for Dojo, so Dojo's reports do not show it as a tip |
 | Tip choices on the machine | nothing found in the API | no | no | | |
 | Pre-authorisation | `captureMode: Manual`, `autoExpireIn` under 7 days (PAC, pre-authorisation) | yes, entry flag `hold` | preview | fake | holds in core (ut-docs#8590) |
+| Capture whose request never arrived | no key for a capture; no list of attempts | stays unknown, never sent again | with a hold | fake | **a manager path in core**: look in Dojo's portal, then mark it captured or not; until then the hold stays open and the sale unknown |
 | Capture, full and part | `POST /payment-intents/{id}/captures`; no idempotency key | yes, sent once, then only read | with a hold | fake | same; the cloud does not check the amount of this op |
 | Release | `POST /payment-intents/{id}/reversal` | yes | with a hold | fake | same |
 | Raise a hold | `POST /payment-intents/{id}/amount`, new total | logic only, no way to reach it | no | fake | till seam `.increment`; relay op `intent_amount`; Dojo's pages contradict each other |
@@ -44,10 +45,12 @@ State of 24 December 2026, plugin 0.2.0 (epic ut-docs#8546). Sources: Dojo's Ope
 5. **ut-cloud relay binding**: no check for the amount of a capture (its body holds no currency), and no tip pointer for Dojo.
 6. **Contract**: `.refund_card`, `.increment` ("later work"), more words for the waiting panel.
 
-7. **ut-cloud seed** (branch of ut-docs#8548) must take five ops from this manifest, body lists and pins included: `intent_create_tips`, `intent_create_hold`, `session_signature`, `intent_capture`, `intent_reversal`.
+7. **ut-cloud seed** (branch of ut-docs#8548) may take three ops from this manifest, body lists and pins included: `intent_create_tips`, `intent_create_hold`, `session_signature`.
+   **Not `intent_capture` and `intent_reversal`** (role `main` only in the manifest): they carry no binding, and Dojo reverses a captured payment on the same day, so a till could send a sale back with no refund check.
+   The seed may take them only when the cloud checks, on each call, that the intent is `Authorized` with no capture.
    Until then the preview functions that need them end in `not_configured`, with nothing sent. The ops of an ordinary sale and refund equal that seed.
 8. **ut-cloud refund check** (same branch): its Dojo rule has no `key_life_hours`, so it never passes on a repeat with the same key. It asks Dojo for `refundedAmount` and, after ten minutes, lets a refund go again that Dojo does not show.
-   A lost refund that Dojo **does** show therefore stays unknown in the till until a manager closes it. The answer to question 1 would allow a value there.
+   A lost refund that Dojo **does** show therefore stays unknown in the till until a manager closes it. The answer to question 1 would allow a value there. The plugin itself no longer sends a repeat once money shows: the same rule.
 
 ## Tip fields, as documented
 
@@ -96,4 +99,9 @@ Relay ops to add with seam 6 (nobody may add them before; the cloud also wants a
 14. Is the order of `terminalSessionHistory` fixed?
 15. Is there an API for settlements, payouts and disputes?
 16. Webhooks: one secret per subscription? Does a repeated event carry the same `id`? Can card data other than a masked number arrive?
-17. Please send: `software-house-id`, `reseller-id`, a sandbox key and virtual machines for SIP0, DIP0, TIP0 and SIS0. What are the steps to go live, and must we certify matched and unlinked refunds on the machine when we use only the refund by payment?
+17. Does a session that still runs appear in `terminalSessionHistory` at once? The API calls it "the past events of the terminal session". Until we know, a session request whose answer was lost keeps the sale unknown.
+18. Can an intent that has a declined attempt be refunded? The refund page says "no ... payment attempts, including unsuccessful".
+19. Is `idempotencyKey` honoured on `POST /payment-intents`? The API names it only for refunds.
+20. What does 409 on `POST /terminal-sessions` mean: the machine is busy, or an active session exists on this intent?
+21. Partial capture: the pre-authorisation page says the rest is released after one partial capture, the API says "multiple partial captures can be made". Which is true for Pay at Counter?
+22. Please send: `software-house-id`, `reseller-id`, a sandbox key and virtual machines for SIP0, DIP0, TIP0 and SIS0. What are the steps to go live, and must we certify matched and unlinked refunds on the machine when we use only the refund by payment?

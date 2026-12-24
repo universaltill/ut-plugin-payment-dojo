@@ -462,8 +462,8 @@ func TestRefundUnknownIntentAndLostReply(t *testing.T) {
 	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineUnknown {
 		t.Fatalf("a lost refund reply is unknown, got %q", reason)
 	}
-	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != "" {
-		t.Fatalf("the repeat of the same event (same key) settles it: %q", reason)
+	if _, reason := refundMain(r.b, r.clk, r.st, ev); reason != declineUnknown {
+		t.Fatalf("the money shows: the repeat is not sent, a manager closes it: %q", reason)
 	}
 	if r.f.intents[pi].Refunded != 200 {
 		t.Fatalf("refunded exactly once, got %d", r.f.intents[pi].Refunded)
@@ -562,12 +562,12 @@ func TestReaderRefRoundTripAndRefusals(t *testing.T) {
 			t.Fatalf("round trip %s -> %s -> %s", id, ref, back)
 		}
 	}
-	for _, id := range []string{"", "x", "tm_", "tm_zz", "tm_65a7e8c0bee9b6390862337c/../x", "TM_65a7e8c0bee9b6390862337c"} {
+	for _, id := range []string{"", "x", "tm_", "tm_z-z", "tm_sandbox_", "tm_65a7e8c0bee9b6390862337c/../x", "TM_65a7e8c0bee9b6390862337c", "tm_" + strings.Repeat("a", 65)} {
 		if _, ok := readerRef(id); ok {
 			t.Errorf("%q must not be carried", id)
 		}
 	}
-	for _, ref := range []string{"", "tu_65a7", "dt_xyz", "ds_", "dt_65a7e8c0bee9b6390862337c0"} {
+	for _, ref := range []string{"", "tu_65a7", "dt_x-z", "ds_", "dt_" + strings.Repeat("a", 65)} {
 		if _, ok := dojoTerminal(ref); ok {
 			t.Errorf("%q is not a Dojo reader ref", ref)
 		}

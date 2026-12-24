@@ -7,7 +7,7 @@
 - **Sales of unknown outcome** (#8575). An earlier call of the same sale is settled before anything else. No refusal of a repeat frees the sale. The record is written and read back
   before a session is asked for; without it nothing is sent. One file per payment, so two sales at once cannot lose a record. New: `payment.dojo.cancel`, `payment.dojo.status`, and a wait of
   285 seconds where the till supports it (30 seconds as before where it does not).
-- **Refunds** (#8576). One record per refund. A repeat looks first; no refusal of a repeat frees the refund; the same amount again after a lost answer is paid once; split refunds that stop halfway say
+- **Refunds** (#8576). One record per refund. A repeat looks first; no refusal of a repeat frees the refund; the same amount again after a lost answer is sent only while Dojo shows no money for the first, and then carries its key; split refunds that stop halfway say
   `refund_partial` and the repeat sends only the rest. Only codes on the contract's fixed list are sent (ut-docs PR 8775).
 - **Off by default** (`dojo_capabilities_preview`): typed TID (#8574), slip text and signature question (#8578), tip screen (#8579), holds with capture and release (#8577).
 - **No way in at all**: refund on the machine (matched) and raising a hold. The till has no seam, the manifest has no relay op.
@@ -18,14 +18,15 @@
 - **Merging cannot publish.** Before, a merge with a new version tagged itself and uploaded an unapproved release. `RELEASE_HOLD` now stops tag, GitHub release and upload. Approval was already
   off (`AUTO_APPROVE=false`, read with `gh variable list`).
 - `docs/capability-matrix.md`, `docs/webhooks-design.md` (#8580, design only).
+- **Review of PR 2, first round** (all as new commits, failing test first): no repeat once money shows; `cancelled` and `not_found` never after a session request that may have been sent; `closed_refunds` read; `min_pos_version` 0.45.1; capture and reversal on the main till only and kept out of the seed list; the release-hold test checks the exact steps and runs the hold step (four workflow mutants killed);
+  a decline stands only on a `Created` intent; Dojo's terminal id example `tm_sandbox_amxm22C23` is carried; status waits while the intent is being created. Five questions added (17 to 21).
 
 ## Risks for the reviewer
 
-1. **`keyTrust`, one hour** (`refund.go`). When money shows on the payment, the same key is sent again only within an hour. Dojo documents the key but not how long it is remembered. If it forgets sooner, a repeat within the hour pays twice.
+1. **A repeat is sent again only while Dojo shows no money beyond the record's starting point** (`refund.go`, `send`). It relies on `refundedAmount` showing a refund at once (question 2). If it lags, a repeat with a key Dojo forgot could pay twice. The one-hour key trust of the first version is gone (review finding 1: 600 for 300 when Dojo forgot the key).
 2. **Money nobody here booked** (another till, Dojo's portal) stops a refund of the same or a smaller amount (`refund_not_sent`). Safe, but after a large refund in the portal a small one from the till is refused; the way out is the portal.
 3. **An open refund of another amount** blocks until Dojo shows it, however long that takes. The way out for the cashier: refund the first amount again; it is paid once.
-4. **`not_found`** (`status.go`) is said when the record shows that no session was asked for, or when Dojo shows the open intent without one. It relies on `terminalSessionHistory` being complete. If it lags, the next try asks for a second session on the
-   same intent; Dojo documents 409 for that, and a refused repeat stays unknown.
+4. **`not_found`** (`status.go`) is said only when the record shows that no session was asked for and the authorize is over. After a lost session request the next Pay still asks for a session on the same intent when the history shows none; a live one should make Dojo answer 409 (question 20), and a refused repeat stays unknown.
 5. **A capture whose request never arrived** stays unknown for ever and a manager must close it. Sending it again could capture twice: Dojo has no key for it.
 6. **`Declined` and `Canceled` of a session are believed** without reading the intent. Dojo's go-live list does the same.
 7. **Wait of 285 seconds**: how long a Dojo session itself waits is not documented. It cancels 45 seconds before the end.
@@ -50,6 +51,12 @@ drop: refunded without a record
 300 once, got 600
 got "refund_denied", 1000                       (a full refund with a lost answer)
 {amount:300 booked:0 want:refund_not_sent}: got ""
+got "", 1 sent, 600 refunded                    (review: Dojo forgot the key)
+the session is live on the machine: {... reason:cancelled ...}
+status: map[outcome:not_found]                  (a live session the history does not list)
+not_refunded: got "refund_not_sent", 0          (closed_refunds not read)
+Declined, captured: {... reason:card_declined ...}
+tm_sandbox_amxm22C23: "" false
 got "", 200                                     (one payment listed twice: 400 asked, 200 paid, told as refunded)
 a machine asks for 500 on a sale of 400 (1 sessions)
 (binding_mismatch) got "invalid_refund_amount"

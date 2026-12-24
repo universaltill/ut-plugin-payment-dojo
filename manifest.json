@@ -8,7 +8,7 @@
   "canonical_type": "payment",
   "runtime": "wasm",
   "device_arch": "any",
-  "min_pos_version": "0.43.0",
+  "min_pos_version": "0.45.1",
   "countries": [
     "GB"
   ],
@@ -315,8 +315,7 @@
         "path": "/payment-intents/{param:id}/captures",
         "body_max": 256,
         "roles": [
-          "main",
-          "additional"
+          "main"
         ],
         "body_fields": [
           "/amount"
@@ -326,8 +325,7 @@
         "method": "POST",
         "path": "/payment-intents/{param:id}/reversal",
         "roles": [
-          "main",
-          "additional"
+          "main"
         ]
       },
       "intent_create_tips": {
