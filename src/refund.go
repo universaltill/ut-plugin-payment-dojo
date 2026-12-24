@@ -97,6 +97,10 @@ const (
 	// callAlive: a plugin call lives 30 s at most. A record touched later than
 	// this may belong to a call that is running now.
 	callAlive = 90 * time.Second
+	// repeatWait: no repeat with the same key until this long after it was
+	// first sent. Dojo does not say how soon a refund shows in
+	// refundedAmount [U]; a short wait covers a short lag.
+	repeatWait = 2 * time.Minute
 )
 
 func refundKey(event, ref string, amount int64) string {
@@ -378,6 +382,9 @@ func (f *refunder) send(i int) string {
 		return declineUnknown // a later refund settled it: a person decides
 	}
 	if repeat {
+		if f.clk.now().Sub(time.Unix(l.At, 0)) < repeatWait {
+			return declineUnknown // Dojo may not show it yet
+		}
 		in, why := f.look(l.Ref)
 		if why != "" || in.Refunded < l.Base {
 			return declineUnknown

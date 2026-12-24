@@ -20,10 +20,11 @@
 - `docs/capability-matrix.md`, `docs/webhooks-design.md` (#8580, design only).
 - **Review of PR 2, first round** (all as new commits, failing test first): no repeat once money shows; `cancelled` and `not_found` never after a session request that may have been sent; `closed_refunds` read; `min_pos_version` 0.45.1; capture and reversal on the main till only and kept out of the seed list; the release-hold test checks the exact steps and runs the hold step (four workflow mutants killed);
   a decline stands only on a `Created` intent; Dojo's terminal id example `tm_sandbox_amxm22C23` is carried; status waits while the intent is being created. Five questions added (17 to 21).
+- **Follow-up (branch `fix/8546-refund-repeat-wait`)**: no same-key repeat within two minutes of the first send; tests that a manager's decision never changes a finished part and that "not refunded" is stored as void. Red: `0s after: got "", 1 sent`. Independent review: pending.
 
 ## Risks for the reviewer
 
-1. **A repeat is sent again only while Dojo shows no money beyond the record's starting point** (`refund.go`, `send`). It relies on `refundedAmount` showing a refund at once (question 2). If it lags, a repeat with a key Dojo forgot could pay twice. The one-hour key trust of the first version is gone (review finding 1: 600 for 300 when Dojo forgot the key).
+1. **A repeat is sent again only while Dojo shows no money beyond the record's starting point** (`refund.go`, `send`). It waits two minutes after the first send (`repeatWait`, follow-up of the review), then relies on `refundedAmount` showing the refund by then (question 2). If it lags, a repeat with a key Dojo forgot could pay twice. The one-hour key trust of the first version is gone (review finding 1: 600 for 300 when Dojo forgot the key).
 2. **Money nobody here booked** (another till, Dojo's portal) stops a refund of the same or a smaller amount (`refund_not_sent`). Safe, but after a large refund in the portal a small one from the till is refused; the way out is the portal.
 3. **An open refund of another amount** blocks until Dojo shows it, however long that takes. The way out for the cashier: refund the first amount again; it is paid once.
 4. **`not_found`** (`status.go`) is said only when the record shows that no session was asked for and the authorize is over. After a lost session request the next Pay still asks for a session on the same intent when the history shows none; a live one should make Dojo answer 409 (question 20), and a refused repeat stays unknown.

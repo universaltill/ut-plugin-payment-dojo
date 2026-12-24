@@ -225,6 +225,7 @@ func TestSplitRefundThatStopsHalfwayIsPartialAndTheRepeatSendsOnlyTheRest(t *tes
 			t.Errorf("%s: want refund_partial, got %q", how, reason)
 		}
 		r.b.hook, r.f.refundStatus = nil, 0
+		r.later() // a repeat waits two minutes after the first send
 		want := ""
 		if how == "lost" {
 			want = declineRefundPart // the second part shows: never sent again
