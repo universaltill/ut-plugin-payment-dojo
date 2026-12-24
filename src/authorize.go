@@ -507,6 +507,11 @@ func (c *charger) reuseIntent() (o outcome, stop bool) {
 		// The basket changed between taps: the open intent is for another
 		// amount. Cancel it (no session is on it, so no money can move).
 		c.dropIntent()
+		if c.a.Intent != "" {
+			// Not confirmed, and a lost session request may still reach it.
+			// Never go on with it: the machine would ask for the OLD amount.
+			return refused(declineUnknown), true
+		}
 	}
 	return o, false
 }

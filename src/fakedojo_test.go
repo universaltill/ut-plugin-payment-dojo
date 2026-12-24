@@ -77,6 +77,8 @@ func (k *memKV) put(key string, v []byte) error {
 type memBlobs struct {
 	m    map[string][]byte
 	mode string // "" | refuse (a write fails) | drop (a write is acknowledged and lost) | read (reads fail)
+	// refusePut fails single writes: the store breaks at one point only.
+	refusePut func(name, data string) bool
 }
 
 func (b *memBlobs) get(n string) ([]byte, bool, error) {
@@ -90,6 +92,9 @@ func (b *memBlobs) get(n string) ([]byte, bool, error) {
 func (b *memBlobs) put(n string, v []byte) error {
 	if !blobNameRe.MatchString(n) {
 		return fmt.Errorf("bad name %q", n)
+	}
+	if b.refusePut != nil && b.refusePut(n, string(v)) {
+		return fmt.Errorf("refused")
 	}
 	switch b.mode {
 	case "refuse":
