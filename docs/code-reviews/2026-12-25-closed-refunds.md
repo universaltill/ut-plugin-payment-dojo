@@ -26,7 +26,7 @@
 
 ## PR 3 of this repository (`repeatWait`)
 
-Both are needed. PR 3 makes a repeat wait two minutes after the first send; this one is about other refunds. They merge without a conflict in the code. One test of PR 3 needs one line: `TestADecisionNeverChangesAFinishedPart` gives the decision in the same second as the request, which is too early now (`r.later()` before the second refund). Whoever merges second adds it.
+Both are needed. PR 3 makes a repeat wait two minutes after the first send; this one is about other refunds. Tried on 2026-12-25 against its head 84f4ce2: the code merges by itself, the paragraph "Refunds" in `CLAUDE.md` needs a hand (keep both texts). One test of PR 3 needs one line: `TestADecisionNeverChangesAFinishedPart` gives the decision in the same second as the request, which is too early now (`r.later()` before the second refund). With that line all tests of both pass. Whoever merges second does both.
 
 ## Risks for the reviewer
 
@@ -47,6 +47,8 @@ another payment: "", 100
 {shown:300 booked:[] want:refund_not_sent}: ""
 made true, not refunded: ""   (refundedAmount null)
 ```
+
+Mutations: 23 of the new lines. Survivors change nothing that is sent (order of two decisions; decisions about the refund itself; a finished leg under two minutes old).
 
 Older tests that pinned the old rule were changed (`refund_unknown_test.go`, `review_test.go`).
 
