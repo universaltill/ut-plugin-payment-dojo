@@ -6,6 +6,7 @@ package main
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -18,8 +19,7 @@ const (
 	legVoid     = "void" // proven: this try moved no money, and the till was told
 	// Closed by a later refund of the same payment (settleOthers); the till
 	// was never told how this one ended:
-	legTaken = "taken" // the later one took over its key and its money
-	legShown = "shown" // Dojo shows its money beside the later one's
+	legTaken = "taken" // the later one took over its key, or its money is in the till's books
 )
 
 type legRecord struct {
@@ -58,7 +58,7 @@ func loadRefund(st blobStore, id string) (r refundRecord, found bool, err error)
 func saveRefund(st blobStore, clk clock, r refundRecord) error {
 	r.At, r.Done, r.Refs = clk.now().Unix(), true, nil
 	for _, l := range r.Legs {
-		if l.State == legPrepared || l.State == legSent {
+		if l.open() {
 			r.Done = false
 		}
 		r.Refs = append(r.Refs, l.Ref)
@@ -84,7 +84,7 @@ type otherLeg struct {
 	legRecord
 }
 
-func (o otherLeg) open() bool { return o.State == legPrepared || o.State == legSent }
+func (l legRecord) open() bool { return l.State == legPrepared || l.State == legSent }
 
 func othersOn(st blobStore, ref, notID string) ([]otherLeg, error) {
 	names, err := st.list()
@@ -124,29 +124,41 @@ func closeLeg(st blobStore, clk clock, o otherLeg, state string) error {
 	return saveRefund(st, clk, r)
 }
 
-// applyClosed takes the decisions of a manager about unknown refunds of this
-// sale (contract: closed_refunds): "refunded" counts the open legs as done,
-// "not_refunded" forgets them. Only open legs change, never this refund's
-// own record. Best effort: a record that cannot be changed stays open, so it
-// keeps blocking, which is safe.
-func applyClosed(st blobStore, clk clock, self string, closed []closedRefund) {
+// applyRefunded counts the open legs of refunds that a manager closed as
+// "refunded" as done (contract: closed_refunds). Never this refund's own record.
+// Best effort: a record that cannot be changed stays open and keeps blocking.
+// "not_refunded" is not believed: see closedNotMade.
+func applyRefunded(st blobStore, clk clock, self string, closed []closedRefund) {
 	for _, c := range closed {
-		state := map[string]string{"refunded": legDone, "not_refunded": legVoid}[c.Decision]
-		if state == "" || c.RefundID == "" || c.RefundID == self {
-			continue
+		if c.Decision == decidedRefunded && c.RefundID != "" && c.RefundID != self && !saidNotRefunded(closed, c.RefundID) {
+			endLegs(st, clk, c.RefundID, legDone)
 		}
-		r, found, err := loadRefund(st, c.RefundID)
-		if err != nil || !found {
-			continue
+	}
+}
+
+const (
+	decidedRefunded    = "refunded"
+	decidedNotRefunded = "not_refunded"
+)
+
+// saidNotRefunded: of two decisions about one refund the careful one counts.
+func saidNotRefunded(closed []closedRefund, id string) bool {
+	return slices.Contains(closed, closedRefund{RefundID: id, Decision: decidedNotRefunded})
+}
+
+// endLegs gives the open legs of a closed refund their end.
+func endLegs(st blobStore, clk clock, id, state string) {
+	r, found, err := loadRefund(st, id)
+	if err != nil || !found {
+		return
+	}
+	changed := false
+	for i := range r.Legs {
+		if l := &r.Legs[i]; l.open() {
+			l.State, changed = state, true
 		}
-		changed := false
-		for i := range r.Legs {
-			if l := &r.Legs[i]; l.State == legPrepared || l.State == legSent {
-				l.State, changed = state, true
-			}
-		}
-		if changed && saveRefund(st, clk, r) == nil {
-			logf("dojo: a refund closed by a manager no longer blocks (%s)", c.Decision)
-		}
+	}
+	if changed && saveRefund(st, clk, r) == nil {
+		logf("dojo: a refund closed by a manager no longer blocks (%s)", state)
 	}
 }
