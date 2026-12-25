@@ -143,23 +143,24 @@ type fSession struct {
 }
 
 type fakeDojo struct {
-	t           *testing.T
-	srv         *httptest.Server
-	mu          sync.Mutex
-	intents     map[string]*fIntent
-	sessions    map[string]*fSession
-	order       []string // session ids, creation order
-	byKey       map[string]string
-	refunds     map[string]string
-	next        int
-	sameTID     bool
-	cardRefunds int64 // paid back by refund sessions
-	tip         int64
-	reqs        []string // "METHOD path" only, never a body or a header
-	noIdemp     bool     // the intent create ignores idempotencyKey (the docs name it only for refunds)
-	denyAll     int      // when set, every call answers this status (401: a bad key)
-	short       int64    // the captured amount is this much below the intent (a short capture)
-	termStat    map[string]string
+	t            *testing.T
+	srv          *httptest.Server
+	mu           sync.Mutex
+	intents      map[string]*fIntent
+	sessions     map[string]*fSession
+	order        []string // session ids, creation order
+	byKey        map[string]string
+	refunds      map[string]string
+	next         int
+	sameTID      bool
+	cardRefunds  int64 // paid back by refund sessions
+	tip          int64
+	reqs         []string // "METHOD path" only, never a body or a header
+	noIdemp      bool     // the intent create ignores idempotencyKey (the docs name it only for refunds)
+	nullRefunded bool     // refundedAmount is null, as the schema allows
+	denyAll      int      // when set, every call answers this status (401: a bad key)
+	short        int64    // the captured amount is this much below the intent (a short capture)
+	termStat     map[string]string
 	// nextScript, when set, is the script of the next session created (then cleared).
 	nextScript   []string
 	slip         []any // the receipt lines of a captured session
@@ -238,7 +239,7 @@ func (f *fakeDojo) intentJSON(in *fIntent) map[string]any {
 	}
 	out := map[string]any{"id": in.ID, "status": in.Status, "captureMode": map[bool]string{true: "Manual", false: "Auto"}[in.Manual], "reference": in.Ref,
 		"amount": money(in.Amount, in.Cur), "tipsAmount": money(in.Tips, in.Cur),
-		"totalAmount": money(in.Amount+in.Tips, in.Cur), "refundedAmount": in.Refunded, "captures": capturesJSON(in),
+		"totalAmount": money(in.Amount+in.Tips, in.Cur), "refundedAmount": f.refundedShown(in), "captures": capturesJSON(in),
 		"terminalSessionHistory": hist}
 	if in.Status == "Captured" || in.Status == "Refunded" || in.Status == "Authorized" {
 		out["paymentDetails"] = map[string]any{"authCode": in.Auth, "card": map[string]any{"cardType": "VISA", "last4PAN": "4242",
@@ -797,4 +798,11 @@ func (b *fakeBroker) bindRefund(max int64, pi string) {
 		amount, maxRefund  int64
 		currency, refundPI string
 	}{maxRefund: max, refundPI: pi}
+}
+
+func (f *fakeDojo) refundedShown(in *fIntent) any {
+	if f.nullRefunded {
+		return nil
+	}
+	return in.Refunded
 }

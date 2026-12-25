@@ -1,6 +1,6 @@
 # Dojo: what it offers, what is built, what is proven
 
-State of 24 December 2026, plugin 0.2.0 (epic ut-docs#8546). Sources: Dojo's OpenAPI document of 27 February 2026
+State of 24 December 2026, plugin 0.2.1 (epic ut-docs#8546). Sources: Dojo's OpenAPI document of 27 February 2026
 (<https://docs.dojo.tech/api>) and the pages named in the table, all under <https://docs.dojo.tech>. PAC = `/payments/accept-payments/in-person-payments/pay-at-counter`.
 
 **Nothing here has met Dojo.** "Fake" means: tested only against `src/fakedojo_test.go`, a fake built from those pages.
@@ -105,3 +105,4 @@ Relay ops to add with seam 6 (nobody may add them before; the cloud also wants a
 20. What does 409 on `POST /terminal-sessions` mean: the machine is busy, or an active session exists on this intent?
 21. Partial capture: the pre-authorisation page says the rest is released after one partial capture, the API says "multiple partial captures can be made". Which is true for Pay at Counter?
 22. Please send: `software-house-id`, `reseller-id`, a sandbox key and virtual machines for SIP0, DIP0, TIP0 and SIS0. What are the steps to go live, and must we certify matched and unlinked refunds on the machine when we use only the refund by payment?
+23. Is `refundedAmount` 0 or null on a captured intent with no refund? The plugin takes null as "not known": then a refund whose answer was lost can be freed only by the decision *Refunded* or in the portal.

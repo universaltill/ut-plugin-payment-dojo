@@ -279,6 +279,7 @@ type intentState struct {
 	Tip      int64          `json:"tip_minor"`
 	Total    int64          `json:"total_minor"`
 	Refunded int64          `json:"refunded_minor"`
+	RefKnown bool           `json:"refunded_known"` // false: Refunded proves nothing
 	Expires  string         `json:"expires_at"`
 	Card     cardBlock      `json:"card"`
 	Sessions []sessionState `json:"sessions"`

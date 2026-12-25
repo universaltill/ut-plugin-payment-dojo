@@ -280,6 +280,9 @@ func (f *refunder) check(l *legRecord) string {
 	if err != nil {
 		return declineNotSent
 	}
+	if !in.RefKnown && slices.ContainsFunc(others, func(o otherLeg) bool { return o.State == legSent }) {
+		return declineNotSent // an open refund, and Dojo does not say what went back
+	}
 	if in.Status == iRefunded || l.Amount > in.taken()-in.Refunded {
 		for _, o := range others {
 			if o.State == legSent && in.Refunded > o.Base && f.booked(l.Ref) != in.Refunded {
@@ -385,7 +388,7 @@ func (f *refunder) notMade(id string) bool {
 		if explained < 0 {
 			explained = base
 		}
-		if in.Refunded > max(explained, ours) {
+		if !in.RefKnown || in.Refunded > max(explained, ours) {
 			return false
 		}
 	}
@@ -458,8 +461,8 @@ func (f *refunder) send(i int) string {
 		if why != "" || in.Refunded < l.Base {
 			return declineUnknown
 		}
-		if in.Refunded > l.Base {
-			// Money shows. Dojo does not say how long it keeps a key: a
+		if in.Refunded > l.Base || !in.RefKnown {
+			// Money shows, or Dojo does not say. Dojo does not say how long it keeps a key: a
 			// repeat could pay twice, and the money may be another refund's.
 			// A manager closes it (closed_refunds).
 			return declineUnknown

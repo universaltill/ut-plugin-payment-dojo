@@ -198,3 +198,106 @@ func TestBothDecisionsAboutOneRefund(t *testing.T) {
 		}
 	}
 }
+
+// The till cannot say what it booked: money from before the old refund is not
+// the old refund's.
+func TestMoneyFromBeforeTheClosedRefundIsNotItsMoney(t *testing.T) {
+	r := newRig(t)
+	pi := r.sell("s1", 1000)
+	r.f.intents[pi].Refunded = 200
+	r.b.drop = map[string]int{"refund": 1}
+	_, _ = r.refund("rf-1", one(pi, 300, 1000))
+	r.later()
+	if _, reason := r.refund("rf-2", closed(one(pi, 400, 1000), "rf-1", "not_refunded")); reason != "" || r.refunded(pi) != 600 {
+		t.Errorf("got %q, %d", reason, r.refunded(pi))
+	}
+}
+
+// A decision about the refund itself does not answer it.
+func TestADecisionAboutTheRefundItselfIsNoAnswer(t *testing.T) {
+	for _, d := range []string{"refunded", "not_refunded"} {
+		r, pi := lost(t, true)
+		n := r.refundPosts()
+		if _, reason := r.refund("rf-1", closed(one(pi, 300, 1000, 0), "rf-1", d)); reason != declineUnknown || r.refundPosts() != n {
+			t.Errorf("%s: %q", d, reason)
+		}
+	}
+}
+
+// The new refund's own finished part, and one the till never heard of, explain
+// their money; only the rest is the closed refund's.
+func TestOurOwnFinishedRefundsExplainTheirMoney(t *testing.T) {
+	r, pi := lost(t, false)
+	if _, reason := r.refund("rf-2", closed(one(pi, 200, 1000, 0), "rf-1", "not_refunded")); reason != "" {
+		t.Fatal(reason)
+	}
+	r.later()
+	if _, reason := r.refund("rf-3", closed(one(pi, 500, 1000, 0), "rf-1", "not_refunded")); reason != "" || r.refunded(pi) != 700 {
+		t.Errorf("rf-2 is made and the till was not told: %q, %d", reason, r.refunded(pi))
+	}
+	r.f.intents[pi].Refunded += 100
+	r.later()
+	if _, reason := r.refund("rf-4", closed(one(pi, 150, 1000, 700), "rf-1", "not_refunded")); reason != declineNotSent {
+		t.Errorf("100 more than all of ours: %q", reason)
+	}
+}
+
+// Dojo's schema allows refundedAmount to be null. That is no proof that nothing
+// went back.
+func TestNoRefundedAmountIsNoProof(t *testing.T) {
+	for _, made := range []bool{true, false} {
+		r, pi := lost(t, made)
+		r.f.nullRefunded = true
+		n := r.refundPosts()
+		if _, reason := r.refund("rf-2", closed(one(pi, 400, 1000, 0), "rf-1", "not_refunded")); reason != declineNotSent {
+			t.Errorf("made %v, not refunded: %q", made, reason)
+		}
+		if _, reason := r.refund("rf-3", one(pi, 300, 1000, 0)); reason != declineNotSent {
+			t.Errorf("made %v, the same amount: %q", made, reason)
+		}
+		if _, reason := r.refund("rf-1", one(pi, 300, 1000, 0)); reason != declineUnknown {
+			t.Errorf("made %v, its own repeat: %q", made, reason)
+		}
+		if r.refundPosts() != n {
+			t.Errorf("made %v: %d more sent", made, r.refundPosts()-n)
+		}
+	}
+	r := newRig(t) // a first refund needs no such proof
+	pi := r.sell("s1", 1000)
+	r.f.nullRefunded = true
+	if _, reason := r.refund("rf-1", one(pi, 300, 1000, 0)); reason != "" {
+		t.Errorf("a first refund: %q", reason)
+	}
+}
+
+// The closed refund went to a payment that cannot be read now, and the new one
+// goes to another that can.
+func TestNotRefundedOnAPaymentThatCannotBeRead(t *testing.T) {
+	r, p1 := lost(t, false)
+	p2 := r.sell("s2", 400)
+	_ = p1
+	r.b.hook = func(op string) {
+		r.f.denyAll = 500
+		r.b.hook = func(string) { r.f.denyAll = 0 }
+	}
+	if _, reason := r.refund("rf-2", closed(one(p2, 100, 400, 0), "rf-1", "not_refunded")); reason != declineNotSent || r.refunded(p2) != 0 {
+		t.Errorf("%q, %d", reason, r.refunded(p2))
+	}
+}
+
+// A refund that Dojo refused explains no money.
+func TestARefusedRefundExplainsNoMoney(t *testing.T) {
+	r := newRig(t)
+	pi := r.sell("s1", 1000)
+	r.f.refundStatus = 400
+	if _, reason := r.refund("rf-0", one(pi, 300, 1000, 0)); reason != declineRefundDenied {
+		t.Fatal(reason)
+	}
+	r.f.refundStatus = 0
+	r.b.lose, r.b.loseN = "refund", 1
+	_, _ = r.refund("rf-1", one(pi, 300, 1000, 0))
+	r.later()
+	if _, reason := r.refund("rf-2", closed(one(pi, 100, 1000), "rf-1", "not_refunded")); reason != declineNotSent {
+		t.Errorf("%q", reason)
+	}
+}
