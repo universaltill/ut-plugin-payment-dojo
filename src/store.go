@@ -114,12 +114,16 @@ func prune(st blobStore, prefix string, now time.Time, keep time.Duration) {
 			At   int64    `json:"at"`
 			Done bool     `json:"d"`
 			Refs []string `json:"refs"`
+			Sale string   `json:"sale"`
 		}
 		if ok, err := loadFile(st, n, &r); err != nil || !ok || !r.Done || now.Sub(time.Unix(r.At, 0)) < keep {
 			continue
 		}
 		for _, ref := range r.Refs {
 			_ = st.del(refundIndex(ref) + strings.TrimPrefix(n, prefix))
+		}
+		if r.Sale != "" {
+			_ = st.del(saleIndex(r.Sale) + strings.TrimPrefix(n, prefix))
 		}
 		_ = st.del(n)
 	}

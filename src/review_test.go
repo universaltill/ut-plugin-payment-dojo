@@ -20,7 +20,7 @@ func TestARepeatIsNotSentOnceMoneyShows(t *testing.T) {
 		t.Fatalf("got %q, %d sent, %d refunded", reason, r.refundPosts()-n, r.refunded(pi))
 	}
 	r.f.refunds = map[string]string{}
-	if _, reason := r.refund("rf-2", one(pi, 300, 1000, 0)); reason != declineUnknown || r.refundPosts() != n || r.refunded(pi) != 300 {
+	if _, reason := r.refund("rf-2", one(pi, 300, 1000, 0)); reason != declineNotSent || r.refundPosts() != n || r.refunded(pi) != 300 {
 		t.Fatalf("the same amount under a new id: %q, %d refunded", reason, r.refunded(pi))
 	}
 }
@@ -51,7 +51,6 @@ func TestASessionTheHistoryDoesNotShowIsNeitherCancelledNorNotFound(t *testing.T
 func TestARefundAManagerClosedNoLongerBlocks(t *testing.T) {
 	for decision, booked := range map[string]int64{"not_refunded": 0, "refunded": 300} {
 		r, pi := lost(t, false)
-		r.clk.t = r.clk.t.Add(30 * 24 * time.Hour)
 		p := one(pi, 200, 1000, booked)
 		if _, reason := r.refund("rf-2", p); reason != declineNotSent {
 			t.Fatalf("%s: setup: %q", decision, reason)

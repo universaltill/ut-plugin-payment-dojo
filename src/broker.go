@@ -285,6 +285,7 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 		out["tip_minor"], _ = amountOf(m, "tipsAmount")
 		out["total_minor"], _ = amountOf(m, "totalAmount")
 		out["refunded_minor"] = num(m, "refundedAmount")
+		_, out["refunded_known"] = m["refundedAmount"].(float64) // null or left out: Dojo does not say
 		out["expires_at"] = str(m, "autoExpireAt")
 		out["card"] = cardOf(m)
 		caps := []map[string]any{}

@@ -4,3 +4,5 @@ this repository tags, releases or uploads a version: merging to main cannot
 publish the plugin. Delete the file in the pull request that is meant to be
 the first real release. Approval in the marketplace stays a separate decision
 of a person (repository variable AUTO_APPROVE must stay false).
+The first sandbox step is the proof that refundedAmount is right after a refund
+(docs/capability-matrix.md, "First sandbox step"). Without it this file stays.

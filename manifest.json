@@ -1,7 +1,7 @@
 {
   "id": "com.universaltill.payment-dojo",
   "name": "Dojo Card Terminal",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Take card payments on your Dojo card machine. The till sends the amount to your Dojo machine through the Universal Till cloud (Dojo Pay at Counter); the customer taps or inserts the card on the machine. No card data and no Dojo key reach the till. A payment that cannot be confirmed is shown as unknown and never declined by guess; a refund goes back to the original payment. Connect your Dojo account in my.universaltill.com: open Payments, choose Dojo and paste your Dojo API key, then pick the machine under Settings, Payments, Card readers on the till.",
   "author": "Universal Till",
   "website": "https://universaltill.com",
