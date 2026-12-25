@@ -81,6 +81,23 @@ Relay ops to add with seam 6 (nobody may add them before; the cloud also wants a
                             "body_const": {"/details/sessionType": "MatchedRefund"}}
 ```
 
+## First sandbox step, before `RELEASE_HOLD` goes
+
+Two rules rest on `refundedAmount` being right after a refund, and nobody has seen that yet: a refund closed as "not
+refunded" is freed after two minutes (`closedWait`), and one without a decision after ten (`openWait`), when the total has
+not moved. So this comes before every other test:
+
+1. Take a payment of 10.00. Read the intent: is `refundedAmount` 0 or null?
+2. Refund 3.00 (`POST /payment-intents/{id}/refunds`). Read the intent at once, after 1, 2 and 10 minutes, and the next day.
+   Write down `refundedAmount` and `status` each time.
+3. Refund 2.00 more and read again in the same way: 5.00?
+
+| Seen | Then |
+|---|---|
+| right in every reading from two minutes on | both rules stay |
+| right later than two minutes, but within ten | raise `closedWait` well above it, keep `openWait` well above that |
+| still 0, null or the old total after ten minutes, in any reading | **Stop.** Take `neverMade` out of `src/refund.go` (a refund that Dojo does not show blocks until a decision), do not free "not refunded" by this total, and keep `RELEASE_HOLD` |
+
 ## Questions for Dojo (for the mail of ut-docs#8581)
 
 1. How long is an `idempotencyKey` remembered for a refund? Is it honoured on `POST /payment-intents`, captures, reversal and terminal sessions?

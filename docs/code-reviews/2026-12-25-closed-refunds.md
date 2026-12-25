@@ -62,7 +62,7 @@ PR 3 (head 84f4ce2) is left as it is. Whoever merges it after this one:
 ## Risks for the reviewer
 
 1. If Dojo answers `refundedAmount` null when nothing was refunded, "not refunded" never frees a payment (new question in `docs/capability-matrix.md`).
-2. If `refundedAmount` lags by more than two minutes ("not refunded") or ten (no decision), a refund that was made looks as if it was not.
+2. If `refundedAmount` lags by more than two minutes ("not refunded") or ten (no decision), a refund that was made looks as if it was not, and a new one is paid beside it. Not proven against Dojo. The first sandbox step proves it before `RELEASE_HOLD` goes, with a stop rule (`docs/capability-matrix.md`, "First sandbox step").
 3. A refund made in Dojo's portal and not booked blocks after "not refunded", as the contract says.
 4. Till v0.45.1 cannot free a payment after "Mark as handled" (README).
 
