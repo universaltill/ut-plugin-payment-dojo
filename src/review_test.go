@@ -51,7 +51,6 @@ func TestASessionTheHistoryDoesNotShowIsNeitherCancelledNorNotFound(t *testing.T
 func TestARefundAManagerClosedNoLongerBlocks(t *testing.T) {
 	for decision, booked := range map[string]int64{"not_refunded": 0, "refunded": 300} {
 		r, pi := lost(t, false)
-		r.clk.t = r.clk.t.Add(30 * 24 * time.Hour)
 		p := one(pi, 200, 1000, booked)
 		if _, reason := r.refund("rf-2", p); reason != declineNotSent {
 			t.Fatalf("%s: setup: %q", decision, reason)

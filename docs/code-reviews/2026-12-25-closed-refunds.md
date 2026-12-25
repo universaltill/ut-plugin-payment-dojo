@@ -1,6 +1,6 @@
 # Review record: a refund closed as "not refunded" is asked at Dojo (v0.2.1)
 
-**Independent review: pending.** Findings H1 and M1 of the review of ut-docs PR 8818. Contract: ut-docs `reference/payment-provider-contract.md` at `39506191c`. Tested only against the in-repo fake Dojo; never against Dojo.
+**Independent review: approved at `7c85f23` with findings D1 to D4 (below), all closed in this PR; those changes are not reviewed yet.** Findings H1 and M1 of the review of ut-docs PR 8818. Contract: ut-docs `reference/payment-provider-contract.md` at `39506191c`. Tested only against the in-repo fake Dojo; never against Dojo.
 
 ## The fault
 
@@ -24,14 +24,45 @@
 - `settleOthers`: a new refund does not close an older one that Dojo shows as made. Before, another amount went out beside it, and the same amount answered "unknown" although nothing was sent for it. The state `shown` is gone (never released).
 - `refundedAmount` null or left out is "not known", also for a repeat of the same refund.
 
-## PR 3 of this repository (`repeatWait`)
+## Findings of the review
 
-Both are needed. PR 3 makes a repeat wait two minutes after the first send; this one is about other refunds. Tried on 2026-12-25 against its head 84f4ce2: the code merges by itself, the paragraph "Refunds" in `CLAUDE.md` needs a hand (keep both texts). One test of PR 3 needs one line: `TestADecisionNeverChangesAFinishedPart` gives the decision in the same second as the request, which is too early now (`r.later()` before the second refund). With that line all tests of both pass. Whoever merges second does both.
+| | Before | Now |
+|---|---|---|
+| D1: 3.00 made on card 1, no decision, then 3.00 to card 2 of the same sale | sent, 6.00 paid | not sent; a record keeps its sale (`rs-` index) |
+| D2: the clock was ahead at the first refund and was put right | blocked until the clock got there | the time becomes now, then the normal wait |
+| D3: a refund closed as "refunded" by a manager | its amount explained money at Dojo | only a refund with Dojo's own id does |
+| D4: never made, no decision, another amount | refused without end | sent after ten minutes, only when Dojo's total is the one from before; null or missing total: refused, and the log says so |
+
+- A split refund that was never made is freed the same way, part by part.
+- A refund with nothing older open makes the same three calls as before (look, refund, look). A test counts them.
+- After such a release the old refund's own repeat stays "unknown" and sends nothing.
+- A record of v0.2.0 names no sale. It counts on its own payment, and on another card only when the till names its payment. Otherwise it is taken for another sale's, which must not be stopped.
+
+Red before the change (extract):
+
+```
+0s later: told "", 300 paid                                  (D1)
+"not_refunded" 400, after the wait: "refund_not_sent", 0     (D2)
+rf-2 was made: "", 300 paid                                  (D3)
+after the wait: "refund_not_sent", 0                         (D4)
+split, made false: "refund_not_sent", 0 and 0                (D4, split)
+```
+
+New tests also for the two surviving mutants: the booked amount on a reversal, and two decisions about one refund in both orders. Mutations of the new lines: 29; two survive and change nothing that is sent.
+
+## PR 3 of this repository (`repeatWait`): merge recipe
+
+PR 3 (head 84f4ce2) is left as it is. Whoever merges it after this one:
+
+1. The Go code merges by itself. Only `CLAUDE.md` conflicts, in the paragraph "Refunds": take this PR's text, and in its sentence about a repeat put back "only from two minutes after its first send (`repeatWait`)".
+2. In `src/followup_test.go`, `TestADecisionNeverChangesAFinishedPart`: add `r.later()` after `r.b.hook = nil`. The decision comes in the same second as the request there, which is too early now.
+3. Raise PR 3's version above 0.2.1.
+4. Run `go test ./...`. Tried on 2026-12-25 with these steps: all tests of both pass.
 
 ## Risks for the reviewer
 
 1. If Dojo answers `refundedAmount` null when nothing was refunded, "not refunded" never frees a payment (new question in `docs/capability-matrix.md`).
-2. If `refundedAmount` lags by more than two minutes, a refund that was made looks as if it was not.
+2. If `refundedAmount` lags by more than two minutes ("not refunded") or ten (no decision), a refund that was made looks as if it was not.
 3. A refund made in Dojo's portal and not booked blocks after "not refunded", as the contract says.
 4. Till v0.45.1 cannot free a payment after "Mark as handled" (README).
 
@@ -48,7 +79,7 @@ another payment: "", 100
 made true, not refunded: ""   (refundedAmount null)
 ```
 
-Mutations: 23 of the new lines. Survivors change nothing that is sent (order of two decisions; decisions about the refund itself; a finished leg under two minutes old).
+Mutations: 23 of the first change's lines. Survivors change nothing that is sent.
 
 Older tests that pinned the old rule were changed (`refund_unknown_test.go`, `review_test.go`).
 

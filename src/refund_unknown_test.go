@@ -133,7 +133,7 @@ func TestTheSameAmountAgainAfterALostAnswerCountsOnce(t *testing.T) {
 		pi := r.sell("s1", 1000)
 		r.b.drop = map[string]int{"refund": 1}
 		_, _ = r.refund("rf-1", one(pi, 300, 1000, 0))
-		r.clk.t = r.clk.t.Add(90 * 24 * time.Hour) // time proves nothing
+		r.clk.t = r.clk.t.Add(openWait - time.Second) // longer: sale_refund_test.go
 		if _, reason := r.refund("rf-2", one(pi, 200, 1000, 0)); reason != declineNotSent || r.refunded(pi) != 0 {
 			t.Fatalf("got %q, %d", reason, r.refunded(pi))
 		}

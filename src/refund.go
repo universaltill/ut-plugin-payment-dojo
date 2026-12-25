@@ -148,6 +148,9 @@ func refundMain(b brokerAPI, clk clock, st blobStore, ev event) (ref, reason str
 	} else {
 		f.rec = rec
 	}
+	if f.rec.Sale == "" {
+		f.rec.Sale = ev.Payload.OriginalSaleID
+	}
 	if !found {
 		prune(st, "rf-", clk.now(), refundKeep)
 	}
@@ -185,6 +188,10 @@ func (f *refunder) run(owed bool) (string, string) {
 		}
 	}
 	if f.save() != nil {
+		return "", f.refusal(declineNotSent, owed)
+	}
+	if slices.ContainsFunc(f.rec.Legs, func(l legRecord) bool { return l.State == legPrepared }) && !f.settleSale() {
+		f.voidPrepared()
 		return "", f.refusal(declineNotSent, owed)
 	}
 	for i := range f.rec.Legs {
@@ -281,7 +288,8 @@ func (f *refunder) check(l *legRecord) string {
 		return declineNotSent
 	}
 	if !in.RefKnown && slices.ContainsFunc(others, func(o otherLeg) bool { return o.State == legSent }) {
-		return declineNotSent // an open refund, and Dojo does not say what went back
+		logf("dojo: refund not sent: an older one is open and Dojo does not say how much of the payment went back (%s)", maskRef(l.Ref))
+		return declineNotSent
 	}
 	if in.Status == iRefunded || l.Amount > in.taken()-in.Refunded {
 		for _, o := range others {
@@ -326,6 +334,9 @@ func (f *refunder) booked(ref string) int64 {
 // may not show it yet (Dojo does not say how soon a refund shows [U]).
 const closedWait = 2 * time.Minute
 
+// openWait is the same without a manager's decision (as in the Stripe plugin).
+const openWait = 10 * time.Minute
+
 // closedNotMade asks Dojo about every refund that a manager closed as "not
 // refunded", on every call that carries it (contract: closed_refunds), before
 // anything is sent. true: Dojo shows that none of them was made. Dojo has no
@@ -353,8 +364,8 @@ func (f *refunder) notMade(id string) bool {
 		return false
 	}
 	before := map[string]int64{} // per payment to look at: what Dojo showed before the old refund
-	for _, l := range old.Legs {
-		if l.open() && f.clk.now().Sub(time.Unix(l.Last, 0)) < closedWait {
+	for i, l := range old.Legs {
+		if l.open() && onItsWay(f.st, f.clk, otherLeg{id, i, l}, closedWait) {
 			return false
 		}
 		before[l.Ref] = l.Base
@@ -380,7 +391,7 @@ func (f *refunder) notMade(id string) bool {
 		}
 		ours := int64(0) // includes this refund's own finished parts
 		for _, o := range others {
-			if o.State == legDone {
+			if o.State == legDone && o.ID != "" { // no id: a manager said so, Dojo did not
 				ours += o.Amount
 			}
 		}
@@ -403,8 +414,8 @@ func (f *refunder) notMade(id string) bool {
 //     has booked everything Dojo shows;
 //   - Dojo shows nothing new and the amount is the same: this leg takes over
 //     its idempotency key, so together they pay once;
-//   - nothing new and another amount: this one is not sent, however long ago
-//     the other was. A manager decides (closed_refunds).
+//   - nothing new and another amount: this one is sent once the other was tried
+//     openWait ago (notMadeYet). Before that a manager decides (closed_refunds).
 //
 // At last: money that went back and that the till did not book (another till,
 // Dojo's portal). If this refund could be that
@@ -420,7 +431,7 @@ func (f *refunder) settleOthers(i int) string {
 		if !o.open() {
 			continue
 		}
-		if f.clk.now().Sub(time.Unix(o.Last, 0)) < callAlive {
+		if onItsWay(f.st, f.clk, o, callAlive) {
 			return declineNotSent
 		}
 		if o.State == legPrepared && !o.Heir {
@@ -435,6 +446,7 @@ func (f *refunder) settleOthers(i int) string {
 				l.Heir = false
 				return declineNotSent
 			}
+		case f.neverMade(o, l.Base):
 		default:
 			return declineNotSent
 		}
@@ -447,6 +459,63 @@ func (f *refunder) settleOthers(i int) string {
 		return declineNotSent
 	}
 	return ""
+}
+
+// neverMade: openWait after its last try, Dojo still shows exactly the total
+// from before the open leg o. Only for a total that Dojo does say (RefKnown).
+func (f *refunder) neverMade(o otherLeg, shown int64) bool {
+	return shown == o.Base && !onItsWay(f.st, f.clk, o, openWait)
+}
+
+// settleSale looks at open refunds of the same sale on payments that this one
+// does not touch. false: one was made and is not booked, or that cannot be ruled
+// out. Dojo is asked only when there is such a refund. A record from before
+// v0.2.1 names no sale: it is found when the till names its payment, and else
+// taken for one of another sale, which must not be stopped.
+func (f *refunder) settleSale() bool {
+	var older []otherLeg
+	index := []string{}
+	if f.rec.Sale != "" {
+		index = append(index, saleIndex(f.rec.Sale))
+	}
+	for _, o := range f.p.OriginalPayments {
+		index = append(index, refundIndex(o.TransactionRef))
+	}
+	for _, prefix := range index {
+		found, err := othersIn(f.st, prefix, f.rec.ID)
+		if err != nil {
+			return false
+		}
+		older = append(older, found...)
+	}
+	seen := map[string]bool{}
+	for _, o := range older {
+		at := o.id + " " + strconv.Itoa(o.leg)
+		if seen[at] || !o.open() || slices.ContainsFunc(f.rec.Legs, func(l legRecord) bool { return l.Ref == o.Ref }) {
+			continue // settleOthers looks at this refund's own payments
+		}
+		seen[at] = true
+		if onItsWay(f.st, f.clk, o, callAlive) {
+			return false
+		}
+		if o.State == legPrepared && !o.Heir {
+			continue // that call was stopped before it sent anything
+		}
+		in, why := f.look(o.Ref)
+		if why != "" || !in.RefKnown {
+			logf("dojo: refund not sent: an older one of this sale is open and Dojo does not say how much of its payment went back (%s)", maskRef(o.Ref))
+			return false
+		}
+		booked := in.Refunded > o.Base && f.booked(o.Ref) == in.Refunded
+		if !booked && !f.neverMade(o, in.Refunded) {
+			logf("dojo: refund not sent: an older one of this sale is open on another payment (%s)", maskRef(o.Ref))
+			return false
+		}
+		if closeLeg(f.st, f.clk, o, legTaken) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // send posts leg i and records what is known. "" = refunded.

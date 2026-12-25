@@ -2,7 +2,7 @@ package main
 
 // The records of refunds: one file per refund, and one small index file per
 // payment and refund ("ri-<payment>-<refund>") that finds the others of the
-// same payment.
+// same payment ("rs-<sale>-<refund>": of the same sale).
 
 import (
 	"errors"
@@ -38,12 +38,14 @@ type refundRecord struct {
 	ID   string      `json:"id"` // the refund's event id
 	Legs []legRecord `json:"legs"`
 	Refs []string    `json:"refs"`
+	Sale string      `json:"sale,omitempty"` // "" before v0.2.1, or not known
 	At   int64       `json:"at"`
 	Done bool        `json:"d"` // nothing of it is open
 }
 
 func refundName(id string) string   { return "rf-" + nameHash(id) }
 func refundIndex(ref string) string { return "ri-" + nameHash(ref)[:20] + "-" }
+func saleIndex(sale string) string  { return "rs-" + nameHash(sale)[:20] + "-" }
 
 const refundKeep = 120 * 24 * time.Hour
 
@@ -64,8 +66,15 @@ func saveRefund(st blobStore, clk clock, r refundRecord) error {
 		r.Refs = append(r.Refs, l.Ref)
 	}
 	name := refundName(r.ID)
+	var index []string
 	for _, ref := range r.Refs {
-		if err := putChecked(st, refundIndex(ref)+strings.TrimPrefix(name, "rf-"), []byte("1")); err != nil {
+		index = append(index, refundIndex(ref))
+	}
+	if r.Sale != "" {
+		index = append(index, saleIndex(r.Sale))
+	}
+	for _, prefix := range index {
+		if err := putChecked(st, prefix+strings.TrimPrefix(name, "rf-"), []byte("1")); err != nil {
 			logf("dojo: refund record refused: %v", err)
 			return err
 		}
@@ -86,14 +95,21 @@ type otherLeg struct {
 
 func (l legRecord) open() bool { return l.State == legPrepared || l.State == legSent }
 
+// othersOn lists the legs of other refunds on one payment.
 func othersOn(st blobStore, ref, notID string) ([]otherLeg, error) {
+	all, err := othersIn(st, refundIndex(ref), notID)
+	return slices.DeleteFunc(all, func(o otherLeg) bool { return o.Ref != ref }), err
+}
+
+// othersIn lists every leg of the other refunds under one index.
+func othersIn(st blobStore, index, notID string) ([]otherLeg, error) {
 	names, err := st.list()
 	if err != nil {
 		return nil, err
 	}
 	var out []otherLeg
 	for _, n := range names {
-		h, ok := strings.CutPrefix(n, refundIndex(ref))
+		h, ok := strings.CutPrefix(n, index)
 		if !ok {
 			continue
 		}
@@ -106,21 +122,37 @@ func othersOn(st blobStore, ref, notID string) ([]otherLeg, error) {
 			continue // an index file whose record was never written: nothing was sent
 		}
 		for i, l := range r.Legs {
-			if l.Ref == ref {
-				out = append(out, otherLeg{r.ID, i, l})
-			}
+			out = append(out, otherLeg{r.ID, i, l})
 		}
 	}
 	return out, nil
 }
 
-// closeLeg ends another refund's open leg, on the newest version of its record.
+// closeLeg ends another refund's open leg.
 func closeLeg(st blobStore, clk clock, o otherLeg, state string) error {
+	return changeLeg(st, clk, o, func(l *legRecord) { l.State = state })
+}
+
+// onItsWay: the leg was tried less than wait ago, so its request may still
+// arrive or its call may still run. A time in the future (the clock was ahead
+// then) becomes now: the leg blocks for one wait, not until the clock gets there.
+func onItsWay(st blobStore, clk clock, o otherLeg, wait time.Duration) bool {
+	now := clk.now().Unix()
+	if o.Last > now {
+		logf("dojo: an open refund has a time in the future; it counts from now")
+		_ = changeLeg(st, clk, o, func(l *legRecord) { l.Last, l.At = now, min(l.At, now) })
+		return true
+	}
+	return now-o.Last < int64(wait/time.Second)
+}
+
+// changeLeg changes a leg on the newest version of its record.
+func changeLeg(st blobStore, clk clock, o otherLeg, change func(*legRecord)) error {
 	r, found, err := loadRefund(st, o.id)
 	if err != nil || !found || o.leg >= len(r.Legs) {
 		return errors.Join(err, errors.New("the refund record is gone"))
 	}
-	r.Legs[o.leg].State = state
+	change(&r.Legs[o.leg])
 	return saveRefund(st, clk, r)
 }
 
