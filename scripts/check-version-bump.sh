@@ -53,6 +53,7 @@ SHIPPED_PATTERNS=(
     'README.md'
     'LICENSE'
     'locales/*'
+    'assets/*'
     'src/*'
     'go.mod'
     'go.sum'
