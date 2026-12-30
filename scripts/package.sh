@@ -24,6 +24,8 @@ entries=(manifest.json README.md bin)
 # the convention, since syncLocales() reads locales/ from the INSTALLED
 # bundle, not from this repo checkout.
 [ -d locales ] && entries+=(locales)
+# The logo the till shows on this payment button (icon_path in manifest.json).
+entries+=(assets)
 # COPYFILE_DISABLE stops macOS tar shipping AppleDouble ._* junk (the
 # marketplace bundle-hygiene gate rejects it).
 COPYFILE_DISABLE=1 tar -czf "$OUT" "${entries[@]}"
